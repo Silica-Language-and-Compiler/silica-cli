@@ -29,7 +29,7 @@ Hello, world!
 ```
 
 - [Install](#install) on macOS (Apple Silicon), Linux on AArch64, or Linux on x86-64
-- [Commands](#commands): `build`, `run`, `sildat`, `update`, `version`
+- [Commands](#commands): `build`, `run`, `test`, `install`, `compiler`, `sildat`, `update`, `version`
 - [Hosts and targets](#hosts-and-targets): `--host` and `--target`
 - [What a build does](#what-a-build-does)
 - [The specification](#the-specification), installed to `~/.silica/spec`; `silica spec` explains it to AI agents
@@ -87,6 +87,12 @@ silica run my_app/               # a project folder; main.silica is the entry po
 silica run my_app -- arg1 arg2   # arguments after -- go to the program
 silica build my_app -o bin/app   # choose where the executable goes
 silica build my_app --target linux-aarch64   # generate code for another platform or a board
+silica test my_app               # build and run every *_test.silica under a folder (a test passes on :ok)
+silica install project-bees      # download the latest release zip of a package into ./ext/project-bees/
+silica install project-bees -v v0.1.0   # that release instead of the latest
+silica install https://example.com/lib.zip   # or any zip, by URL or path
+silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
+silica compiler --build          # also build that compiler from source (seeded with the installed one)
 silica sildat app.log app.sildat --capacity 1048576   # pack a text file into a store backing
 silica update                    # update the CLI itself, every installed compiler, the specification and stdlib
 silica update --golden           # install golden assembly from a Trials run into a silica checkout's trials/

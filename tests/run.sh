@@ -398,5 +398,50 @@ expect "golden --target filter"         0 ""              -- ggh --target ESP32-
 expect "golden no matching artifacts fails" 1 ""          -- ggh --target nonesuch
 expect "golden bad --run fails"         1 ""              -- ggh --run abc
 
+# --- silica install: a zip, from a path or a file URL, unpacked into ./ext/<name> ----
+
+mkdir -p "$work/pkg/sub" "$work/ws"
+printf 'fn helper() -> atom { pure :ok }\n' > "$work/pkg/sub/a.silica"
+python3 -c 'import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "sub/a.silica"); z.close()' \
+  "$work/examplepkg.zip" "$work/pkg/sub/a.silica"
+inws() { (cd "$work/ws" && "$cli" "$@"); }
+
+expect "install a zip path"            0 ""              -- inws install "$work/examplepkg.zip"
+[ -f "$work/ws/ext/examplepkg/sub/a.silica" ] && pass "install unpacks into ext/<name>" || fail "install unpacks into ext/<name>"
+expect "install a file URL"            0 ""              -- inws install "file://$work/examplepkg.zip"
+expect "install rejects -v for a zip"  1 ""              -- inws install "$work/examplepkg.zip" -v 1.0
+expect "install needs a package"       1 ""              -- inws install
+expect "install rejects a bad name"    1 ""              -- inws install a/b/c
+
+# --- silica test: *_test.silica programs pass when they return :ok (exit 2) -----------
+
+mkdir -p "$work/suite/nested"
+cp "$work/hello-world/main.silica" "$work/suite/pass_test.silica"
+sed 's/pure :ok/pure :fail/' "$work/hello-world/main.silica" > "$work/suite/nested/fail_test.silica"
+printf 'fn main() -> atom { pure :ok }\n' > "$work/suite/helper.silica"
+
+out="$(inws test "$work/suite" 2>/dev/null)"; ec=$?
+[ "$ec" = 1 ] && pass "test exits 1 when a test fails" || fail "test exits 1 when a test fails" "exit $ec"
+# Tests run in sorted order, so nested/fail_test.silica comes before pass_test.silica.
+case "$out" in *"FAIL nested/fail_test.silica"*"ok   pass_test.silica"*"1 passed, 1 failed"*)
+  pass "test reports each test" ;;
+  *) fail "test reports each test" "$out" ;;
+esac
+case "$out" in *helper*) fail "test ignores files that are not *_test.silica" "$out" ;; *) pass "test ignores files that are not *_test.silica" ;; esac
+expect "test a single passing file"    0 ""              -- inws test "$work/suite/pass_test.silica"
+expect "test needs a path"             1 ""              -- inws test
+expect "test finds no tests"           1 ""              -- inws test "$work/pkg"
+
+# A folder build leaves test programs out, so a test's main does not clash with the project's.
+mkdir -p "$work/proj"
+cp "$work/hello-world/main.silica" "$work/proj/main.silica"
+cp "$work/hello-world/main.silica" "$work/proj/proj_test.silica"
+expect "build skips *_test.silica files" 0 ""            -- "$cli" build "$work/proj"
+
+# --- argument handling of silica compiler -----------------------------------------------
+
+expect "compiler rejects an unknown option" 1 ""          -- inws compiler --nonsense
+
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

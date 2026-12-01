@@ -4,6 +4,9 @@
 #   silica build <file-or-folder>   compile, assemble and link an executable
 #   silica run   <file-or-folder>   build, then execute it
 #   silica sildat <in> <out>        pack a text file into a Silica store backing
+#   silica test <folder-or-file>    build and run the *_test.silica programs under it
+#   silica compiler [--build]       clone the compiler source (and build it)
+#   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
 #   silica spec [--path]            where the specification is and how to read it (for AI)
 #   silica version                  show which compiler is in use
@@ -70,6 +73,19 @@ Commands:
                   non-empty line, the line as a string. --capacity must match the
                   program's (:backing) link (default: the smallest multiple of 4096
                   that holds the lines). Needs python3.
+  test <path>     Build and run every test under <path>: each file whose name ends in
+                  _test.silica (a single .silica file is a test). A test passes when
+                  its main returns :ok (exit status 2). -v and --rebuild as for build.
+  compiler        Clone the Silica compiler source into ~/.silica/src/silica (or pull
+                  it, when it is already there) and print the folder
+  compiler --build
+                  Also build the compiler from that source, seeded with the compiler
+                  silica uses. Prints the new binary (binaries/silica-compiler).
+  install <pkg>   Download the latest release zip of <pkg> into ./ext/<name>/. <pkg> is a
+                  GitHub repository: a name (owner Silica-Language-and-Compiler) or
+                  owner/name. A .zip URL (http, https, file) or a path to a zip works too.
+  install <pkg> -v <version>
+                  Download that release of <pkg> instead of the latest
   spec            Explain where the language specification is and how to use it
                   (written for AI agents; --path prints just the folder)
   version         Print the compiler in use and the release it came from
@@ -103,6 +119,10 @@ Examples:
   silica build my_app --target linux-aarch64
   silica build my_app --target ESP32_S3_raw
   silica sildat app.log app.sildat --capacity 1048576
+  silica test my_app/
+  silica compiler --build
+  silica install project-bees
+  silica install project-bees -v v0.1.0
 EOF
 }
 
@@ -571,10 +591,12 @@ abs_path() { # abs_path <existing path>
   fi
 }
 
-# Every .silica file under <root>, relative, sorted; build output and VCS dirs skipped.
+# Every .silica file under <root>, relative, sorted; build output and VCS dirs skipped. Test
+# programs (*_test.silica, see silica test) are left out: each defines its own main, so they
+# cannot be linked into the project. A test still builds on its own, with the files it uses.
 list_units() {
   (cd "$1" && find . \( -name "$BUILD_DIR_NAME" -o -name .git -o -name _wd_probe -o -name .trial_stdlib \) -prune \
-      -o -type f -name '*.silica' -print) | sed 's|^\./||' | LC_ALL=C sort -u
+      -o -type f -name '*.silica' ! -name '*_test.silica' -print) | sed 's|^\./||' | LC_ALL=C sort -u
 }
 
 # Modules named by `use` lines in the given files (one per line, unique).
@@ -1935,6 +1957,216 @@ cmd_update() {
   return "$ec"
 }
 
+# ---------------------------------------------------------------------------
+# silica test: build and run the test programs under a folder
+
+# A test is a .silica file whose name ends in _test.silica (a file given on its own is a test
+# too). It is built as its own unit, with the sibling files it uses, and passes when it exits
+# with the status of :ok. The README says a main that returns an atom exits with that atom's
+# index, and :ok is 2.
+TEST_OK_STATUS=2
+
+cmd_test() {
+  local target="" verbose=0 rebuild=0 base abs list path shown exe ec out_file
+  local passed=0 failed=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -v|--verbose) verbose=1; shift ;;
+      --rebuild) rebuild=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option: $1 (see: silica help)" ;;
+      *) [ -z "$target" ] || die "unexpected argument: $1"; target="$1"; shift ;;
+    esac
+  done
+  [ -n "$target" ] || die "silica test needs a folder, or a .silica test file"
+  [ -e "$target" ] || die "no such file or folder: $target"
+
+  abs="$(abs_path "$target")"
+  if [ -d "$abs" ]; then
+    base="$abs"
+    list="$(cd "$abs" && find . \( -name "$BUILD_DIR_NAME" -o -name .git \) -prune \
+              -o -type f -name '*_test.silica' -print | LC_ALL=C sort -u | sed "s|^\./|$abs/|")"
+  else
+    case "$abs" in *.silica) ;; *) die "$target is not a .silica file or a folder" ;; esac
+    base="$(dirname "$abs")"
+    list="$abs"
+  fi
+  [ -n "$list" ] || die "no tests in $target (a test is a .silica file whose name ends in _test)"
+
+  select_compiler "" ""
+  out_file="$(mktemp "${TMPDIR:-/tmp}/silica-test.XXXXXX")" || die "cannot create a temporary file"
+  step Testing "$target"
+  # The list is read from fd 3: the builds and programs read stdin, which must not eat the list.
+  while IFS= read -r -u 3 path; do
+    [ -n "$path" ] || continue
+    shown="${path#"$base"/}"
+    BUILT_EXE=""
+    if ! exe="$(build_project "$path" "" "$verbose" "$rebuild" 1>&2 && printf '%s' "$BUILT_EXE")"; then
+      printf 'FAIL %s (did not build)\n' "$shown"
+      failed=$((failed + 1))
+      continue
+    fi
+    ec=0
+    "$exe" </dev/null >"$out_file" 2>&1 || ec=$?
+    if [ "$ec" = "$TEST_OK_STATUS" ]; then
+      printf 'ok   %s\n' "$shown"
+      passed=$((passed + 1))
+    else
+      printf 'FAIL %s (exit %s, wanted %s for :ok)\n' "$shown" "$ec" "$TEST_OK_STATUS"
+      sed -n '1,40p' "$out_file" | sed 's/^/     /'
+      failed=$((failed + 1))
+    fi
+  done 3<<< "$list"
+  rm -f "$out_file"
+
+  printf '\n%d passed, %d failed\n' "$passed" "$failed"
+  [ "$failed" -eq 0 ] || exit 1
+}
+
+# ---------------------------------------------------------------------------
+# silica compiler: the compiler's source checkout, and building it
+
+SILICA_SOURCE_DIR="$SILICA_HOME/src/silica"
+
+cmd_compiler() {
+  local build=0 checkout="$SILICA_SOURCE_DIR" built
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --build) build=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown option for compiler: $1 (see: silica help)" ;;
+    esac
+  done
+  command -v git >/dev/null 2>&1 || die "git is required to clone the compiler"
+
+  if [ -d "$checkout/.git" ]; then
+    step Updating "$checkout"
+    git -C "$checkout" pull --ff-only --quiet || die "could not update $checkout (fix it, or delete it and run again)"
+  elif [ -e "$checkout" ]; then
+    die "$checkout exists but is not a git checkout; move it aside and run again"
+  else
+    mkdir -p "$(dirname "$checkout")" || die "cannot create $(dirname "$checkout")"
+    step Cloning "https://github.com/$SILICA_REPO"
+    git clone --quiet "https://github.com/$SILICA_REPO.git" "$checkout" || die "git clone failed: https://github.com/$SILICA_REPO.git"
+  fi
+
+  if [ "$build" = 0 ]; then
+    printf '%s\n' "$checkout"
+    return 0
+  fi
+
+  command -v make >/dev/null 2>&1 || die "make is required to build the compiler"
+  command -v clang >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 || die "a C compiler (clang or cc) is required to build the compiler"
+  # The seed is the compiler this CLI already uses: the latest release, downloaded if needed.
+  select_compiler "" ""
+  local seed log
+  seed="$(resolve_compiler)" || die "no Silica compiler to build with; run a build once, or set SILICA_COMPILER"
+  log="$checkout/compiler/silica-cli-build.log"
+  step Building "the compiler in $checkout/compiler (log: $log)"
+  if ! make -C "$checkout/compiler" SILICA_COMPILER="$seed" >"$log" 2>&1; then
+    tail -n 25 "$log" >&2
+    die "compiler build failed; full log: $log"
+  fi
+  built="$checkout/binaries/silica-compiler"
+  [ -x "$built" ] || die "the build finished but produced no $built; full log: $log"
+  step Built "$built"
+  info "use it with: SILICA_COMPILER=$built silica build <path>"
+  printf '%s\n' "$built"
+}
+
+# ---------------------------------------------------------------------------
+# silica install: a package's release zip, unpacked into ./ext/<name>/
+
+# A folder name for a package, owner or repository: letters, digits, dot, dash and underscore.
+valid_name() {
+  case "$1" in ''|.|..|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  return 0
+}
+
+# Downloads (or copies) a zip and unpacks its contents into ./ext/<name>/, replacing what was
+# there. <source> is an http(s) or file URL, or a path to a zip file.
+install_zip() { # install_zip <source> <name>
+  local src="$1" name="$2" tmp dest
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-install.XXXXXX")" || die "cannot create a temporary folder"
+  case "$src" in
+    http://*|https://*|file://*)
+      step Downloading "$src"
+      curl -fsSL -o "$tmp/package.zip" "$src" || { rm -rf "$tmp"; die "download failed: $src"; }
+      ;;
+    *)
+      [ -f "$src" ] || { rm -rf "$tmp"; die "no such zip file: $src"; }
+      cp "$src" "$tmp/package.zip" || { rm -rf "$tmp"; die "cannot read $src"; }
+      ;;
+  esac
+  mkdir -p "$tmp/unpacked"
+  unzip_to "$tmp/package.zip" "$tmp/unpacked" || { rm -rf "$tmp"; die "could not unpack $src"; }
+
+  dest="ext/$name"
+  mkdir -p ext || { rm -rf "$tmp"; die "cannot create ./ext"; }
+  rm -rf "$dest"
+  mv "$tmp/unpacked" "$dest" || { rm -rf "$tmp"; die "cannot write $dest"; }
+  rm -rf "$tmp"
+  step Installed "$dest"
+}
+
+# Installs a GitHub release's zip for owner/repo: the latest release, or the one for <version>
+# (tried as given, then with a v in front). The zip named <repo>.zip wins over any other.
+install_release() { # install_release <owner> <repo> <version-or-empty>
+  local owner="$1" repo="$2" version="$3" api json tag urls asset="" u t
+  valid_name "$owner" && valid_name "$repo" || die "not a GitHub package name: $owner/$repo"
+  api="https://api.github.com/repos/$owner/$repo/releases"
+
+  if [ -z "$version" ]; then
+    json="$(http_get "$api/latest")" \
+      || die "no latest release found for $owner/$repo (check the name; a private repository needs GITHUB_TOKEN)"
+  else
+    json=""
+    for t in "$version" "v${version#v}"; do
+      json="$(http_get "$api/tags/$t" 2>/dev/null)" && break
+      json=""
+    done
+    [ -n "$json" ] || die "no release $version of $owner/$repo"
+  fi
+
+  tag="$(printf '%s\n' "$json" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  urls="$(printf '%s\n' "$json" | sed -n 's/^ *"browser_download_url": *"\([^"]*\)".*/\1/p')"
+  while IFS= read -r u; do
+    case "${u##*/}" in
+      *.zip) if [ -z "$asset" ] || [ "${u##*/}" = "$repo.zip" ]; then asset="$u"; fi ;;
+    esac
+  done <<< "$urls"
+  [ -n "$asset" ] || die "release ${tag:-?} of $owner/$repo has no .zip asset"
+
+  info "$owner/$repo ${tag:-}"
+  install_zip "$asset" "$repo"
+}
+
+cmd_install() {
+  local pkg="" version="" base
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -v|--version) [ $# -ge 2 ] || die "$1 needs a version"; version="$2"; shift 2 ;;
+      --version=*) version="${1#--version=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      -*) die "unknown option: $1 (see: silica help)" ;;
+      *) [ -z "$pkg" ] || die "unexpected argument: $1"; pkg="$1"; shift ;;
+    esac
+  done
+  [ -n "$pkg" ] || die "silica install needs a package name, owner/name, or a .zip URL or path"
+  command -v curl >/dev/null 2>&1 || die "curl is required to download packages"
+
+  case "$pkg" in
+    http://*|https://*|file://*|*.zip)
+      [ -z "$version" ] || die "-v applies to a release of a package, not to a zip file"
+      base="${pkg%%\?*}"; base="${base##*/}"; base="${base%.zip}"
+      valid_name "$base" || die "cannot name the package from $pkg (its file name must be plain letters, digits, - _ .)"
+      install_zip "$pkg" "$base"
+      ;;
+    */*) install_release "${pkg%%/*}" "${pkg#*/}" "$version" ;;
+    *)   install_release "Silica-Language-and-Compiler" "$pkg" "$version" ;;
+  esac
+}
+
 main() {
   [ $# -gt 0 ] || { usage; exit 1; }
   SILICA_ARGS=("$@")  # for "Did you mean" suggestions
@@ -1942,6 +2174,9 @@ main() {
   case "$cmd" in
     build|run)           cmd_build_or_run "$cmd" "$@" ;;
     sildat)              cmd_sildat "$@" ;;
+    test)                cmd_test "$@" ;;
+    compiler)            cmd_compiler "$@" ;;
+    install)             cmd_install "$@" ;;
     update)              cmd_update "$@" ;;
     spec)                cmd_spec "$@" ;;
     version|--version)   cmd_version ;;
