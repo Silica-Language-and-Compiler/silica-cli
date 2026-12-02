@@ -7,6 +7,7 @@
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
 #   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
+#   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
 #   silica spec [--path]            where the specification is and how to read it (for AI)
 #   silica version                  show which compiler is in use
@@ -86,6 +87,11 @@ Commands:
                   owner/name. A .zip URL (http, https, file) or a path to a zip works too.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
+  init --extension [<folder>]
+                  Create a new extension (a library for `silica install`) in <folder>
+                  (default: here) from the latest extension template release: sample
+                  module and test, SPEC.md, silica.bom and a release workflow
+                  (see: silica init --help)
   spec            Explain where the language specification is and how to use it
                   (written for AI agents; --path prints just the folder)
   version         Print the compiler in use and the release it came from
@@ -123,6 +129,7 @@ Examples:
   silica compiler --build
   silica install project-bees
   silica install project-bees -v v0.1.0
+  silica init --extension my-extension
 EOF
 }
 
@@ -2083,21 +2090,27 @@ valid_name() {
   return 0
 }
 
+# Downloads (or copies) a zip to <file>. <source> is an http(s) or file URL, or a path to a zip.
+# Returns 1, with a message, on failure.
+fetch_zip() { # fetch_zip <source> <file>
+  case "$1" in
+    http://*|https://*|file://*)
+      step Downloading "$1"
+      curl -fsSL -o "$2" "$1" || { warn "download failed: $1"; return 1; }
+      ;;
+    *)
+      [ -f "$1" ] || { warn "no such zip file: $1"; return 1; }
+      cp "$1" "$2" || { warn "cannot read $1"; return 1; }
+      ;;
+  esac
+}
+
 # Downloads (or copies) a zip and unpacks its contents into ./ext/<name>/, replacing what was
 # there. <source> is an http(s) or file URL, or a path to a zip file.
 install_zip() { # install_zip <source> <name>
   local src="$1" name="$2" tmp dest
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-install.XXXXXX")" || die "cannot create a temporary folder"
-  case "$src" in
-    http://*|https://*|file://*)
-      step Downloading "$src"
-      curl -fsSL -o "$tmp/package.zip" "$src" || { rm -rf "$tmp"; die "download failed: $src"; }
-      ;;
-    *)
-      [ -f "$src" ] || { rm -rf "$tmp"; die "no such zip file: $src"; }
-      cp "$src" "$tmp/package.zip" || { rm -rf "$tmp"; die "cannot read $src"; }
-      ;;
-  esac
+  fetch_zip "$src" "$tmp/package.zip" || { rm -rf "$tmp"; exit 1; }
   mkdir -p "$tmp/unpacked"
   unzip_to "$tmp/package.zip" "$tmp/unpacked" || { rm -rf "$tmp"; die "could not unpack $src"; }
 
@@ -2109,10 +2122,12 @@ install_zip() { # install_zip <source> <name>
   step Installed "$dest"
 }
 
-# Installs a GitHub release's zip for owner/repo: the latest release, or the one for <version>
-# (tried as given, then with a v in front). The zip named <repo>.zip wins over any other.
-install_release() { # install_release <owner> <repo> <version-or-empty>
-  local owner="$1" repo="$2" version="$3" api json tag urls asset="" u t
+# Finds a .zip asset of a GitHub release of owner/repo: the latest release, or the one for
+# <version> (tried as given, then with a v in front). The asset named <preferred> wins over any
+# other zip; with <exact> set to 1, no other zip will do. Sets FOUND_TAG, FOUND_ZIP_URL, and
+# FOUND_SHA_URL (the asset <zip>.sha256, or empty when the release has none).
+find_release_zip() { # find_release_zip <owner> <repo> <version-or-empty> <preferred> <exact>
+  local owner="$1" repo="$2" version="$3" preferred="$4" exact="$5" api json urls u t
   valid_name "$owner" && valid_name "$repo" || die "not a GitHub package name: $owner/$repo"
   api="https://api.github.com/repos/$owner/$repo/releases"
 
@@ -2128,17 +2143,31 @@ install_release() { # install_release <owner> <repo> <version-or-empty>
     [ -n "$json" ] || die "no release $version of $owner/$repo"
   fi
 
-  tag="$(printf '%s\n' "$json" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  FOUND_TAG="$(printf '%s\n' "$json" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  FOUND_ZIP_URL=""
+  FOUND_SHA_URL=""
   urls="$(printf '%s\n' "$json" | sed -n 's/^ *"browser_download_url": *"\([^"]*\)".*/\1/p')"
   while IFS= read -r u; do
     case "${u##*/}" in
-      *.zip) if [ -z "$asset" ] || [ "${u##*/}" = "$repo.zip" ]; then asset="$u"; fi ;;
+      "$preferred") FOUND_ZIP_URL="$u" ;;
+      *.zip) if [ "$exact" != 1 ] && [ -z "$FOUND_ZIP_URL" ]; then FOUND_ZIP_URL="$u"; fi ;;
     esac
   done <<< "$urls"
-  [ -n "$asset" ] || die "release ${tag:-?} of $owner/$repo has no .zip asset"
+  if [ -z "$FOUND_ZIP_URL" ]; then
+    if [ "$exact" = 1 ]; then die "release ${FOUND_TAG:-?} of $owner/$repo has no $preferred"; fi
+    die "release ${FOUND_TAG:-?} of $owner/$repo has no .zip asset"
+  fi
+  while IFS= read -r u; do
+    [ "${u##*/}" = "${FOUND_ZIP_URL##*/}.sha256" ] && FOUND_SHA_URL="$u"
+  done <<< "$urls"
+  return 0
+}
 
-  info "$owner/$repo ${tag:-}"
-  install_zip "$asset" "$repo"
+# Installs a GitHub release's zip for owner/repo. The zip named <repo>.zip wins over any other.
+install_release() { # install_release <owner> <repo> <version-or-empty>
+  find_release_zip "$1" "$2" "$3" "$2.zip" 0
+  info "$1/$2 ${FOUND_TAG:-}"
+  install_zip "$FOUND_ZIP_URL" "$2"
 }
 
 cmd_install() {
@@ -2167,6 +2196,160 @@ cmd_install() {
   esac
 }
 
+# ---------------------------------------------------------------------------
+# silica init --extension: a new extension project, from the extension template's release
+
+SILICA_TEMPLATE_REPO="${SILICA_TEMPLATE_REPO:-Silica-Language-and-Compiler/extension-example}"
+SILICA_TEMPLATE_ASSET="extension-template.zip"
+
+# The value of key in [section] of a silica.bom, unquoted (a "string" value only).
+bom_string() { # bom_string <file> <section> <key>
+  awk -v want_section="$2" -v want_key="$3" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[[:space:]]*\[/ { s = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*(#.*)?$/, "", s); section = s; next }
+    section == want_section {
+      k = $0; sub(/[[:space:]]*=.*$/, "", k); gsub(/^[[:space:]]+/, "", k)
+      if (k != want_key) next
+      v = $0; sub(/^[^=]*=[[:space:]]*/, "", v)
+      if (v ~ /^"/) { sub(/^"/, "", v); sub(/".*$/, "", v) } else { sub(/[[:space:]]*#.*$/, "", v) }
+      print v; exit
+    }' "$1"
+}
+
+# Prints <path> as a basic regular expression that matches it literally.
+bre_escape() { printf '%s' "$1" | sed 's/[][\.*^$/]/\\&/g'; }
+
+init_help() {
+  cat <<'EOF'
+Usage: silica init --extension [<folder>] [options]
+
+Creates a new Silica extension (a library that projects add with `silica install`) in <folder>,
+from the latest release of the extension template (Silica-Language-and-Compiler/extension-example).
+<folder> defaults to the current folder, and must be new or empty (a .git folder is allowed). Its
+name becomes the extension's name: [package].name in silica.bom, the release zip <name>.zip, and
+the name in README.md and SPEC.md.
+
+The project gets a sample module (src/example_math.silica) and its test, SPEC.md (the
+specification users and AI agents read), silica.bom (the bill of materials), an example program,
+tools/package.sh, and a GitHub workflow that tests every push and releases each merge into main.
+
+Options:
+  --name <name>          Name the extension <name> instead of after the folder
+  -v, --version <ver>    Use that release of the template instead of the latest
+  --from <zip>           Use this template zip (an http, https or file URL, or a path) instead
+  --no-git               Do not run `git init` in the new folder
+  -h, --help             Show this message
+
+Environment:
+  SILICA_TEMPLATE_REPO   The template's GitHub repository (owner/name)
+
+Examples:
+  silica init --extension my-extension
+  silica init --extension . --name sensor-filters
+  silica init --extension my-extension -v v0.1.0
+EOF
+}
+
+cmd_init() {
+  local kind="" dest="" name="" version="" from="" git=1 tmp root entry entries old want got f
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --extension) kind=extension; shift ;;
+      --name) [ $# -ge 2 ] || die "$1 needs a name"; name="$2"; shift 2 ;;
+      --name=*) name="${1#--name=}"; shift ;;
+      -v|--version) [ $# -ge 2 ] || die "$1 needs a version"; version="$2"; shift 2 ;;
+      --version=*) version="${1#--version=}"; shift ;;
+      --from) [ $# -ge 2 ] || die "$1 needs a zip URL or path"; from="$2"; shift 2 ;;
+      --from=*) from="${1#--from=}"; shift ;;
+      --no-git) git=0; shift ;;
+      -h|--help) init_help; exit 0 ;;
+      -*) die "unknown option: $1 (see: silica init --help)" ;;
+      *) [ -z "$dest" ] || die "unexpected argument: $1"; dest="$1"; shift ;;
+    esac
+  done
+  [ "$kind" = extension ] || die "silica init needs --extension (the only kind of project it makes so far; see: silica init --help)"
+  [ -z "$from" ] || [ -z "$version" ] || die "-v applies to a release of the template, not to --from"
+  dest="${dest:-.}"
+
+  if [ -e "$dest" ]; then
+    [ -d "$dest" ] || die "$dest exists and is not a folder"
+    entries="$(cd "$dest" && ls -A)"
+    while IFS= read -r entry; do
+      case "$entry" in ''|.git|.DS_Store) ;; *) die "$dest is not empty (found $entry); silica init --extension needs a new or empty folder" ;; esac
+    done <<< "$entries"
+  fi
+  if [ -z "$name" ]; then
+    if [ -d "$dest" ]; then name="$(basename "$(abs_path "$dest")")"; else name="$(basename "$dest")"; fi
+  fi
+  valid_name "$name" || die "\"$name\" cannot name an extension: use letters, digits, - _ . (or pass --name)"
+  command -v curl >/dev/null 2>&1 || die "curl is required to download the template"
+
+  if [ -z "$from" ]; then
+    case "$SILICA_TEMPLATE_REPO" in */*) ;; *) die "SILICA_TEMPLATE_REPO must be owner/name" ;; esac
+    find_release_zip "${SILICA_TEMPLATE_REPO%%/*}" "${SILICA_TEMPLATE_REPO#*/}" "$version" "$SILICA_TEMPLATE_ASSET" 1
+    info "$SILICA_TEMPLATE_REPO ${FOUND_TAG:-}"
+  fi
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-init.XXXXXX")" || die "cannot create a temporary folder"
+  if [ -n "$from" ]; then
+    fetch_zip "$from" "$tmp/template.zip" || { rm -rf "$tmp"; exit 1; }
+  else
+    fetch_zip "$FOUND_ZIP_URL" "$tmp/template.zip" || { rm -rf "$tmp"; exit 1; }
+    if [ -n "$FOUND_SHA_URL" ]; then
+      curl -fsSL -o "$tmp/template.zip.sha256" "$FOUND_SHA_URL" || { rm -rf "$tmp"; die "download failed: $FOUND_SHA_URL"; }
+      want="$(cut -d' ' -f1 < "$tmp/template.zip.sha256")"
+      got="$("${SHA256[@]}" < "$tmp/template.zip" | cut -d' ' -f1)"
+      [ -n "$want" ] && [ "$want" = "$got" ] || { rm -rf "$tmp"; die "checksum mismatch for $SILICA_TEMPLATE_ASSET"; }
+    fi
+  fi
+  mkdir -p "$tmp/unpacked"
+  unzip_to "$tmp/template.zip" "$tmp/unpacked" || { rm -rf "$tmp"; die "could not unpack the template"; }
+
+  # A zip that holds one folder (as GitHub's source archives do) is that folder's contents.
+  root="$tmp/unpacked"
+  entries="$(cd "$root" && ls -A)"
+  if [ "$(printf '%s\n' "$entries" | sed '/^$/d' | wc -l | tr -d ' ')" = 1 ] && [ -d "$root/$entries" ]; then
+    root="$root/$entries"
+  fi
+  [ -f "$root/silica.bom" ] || { rm -rf "$tmp"; die "the template has no silica.bom; it is not an extension template"; }
+
+  # Rename: the template's name becomes the new one in every text file but the workflows (whose
+  # check for the template repository must keep its name) and the license. The new extension
+  # starts at version 0.1.0.
+  old="$(bom_string "$root/silica.bom" package name)"
+  if [ -n "$old" ] && [ "$old" != "$name" ]; then
+    (cd "$root" && grep -rlI --exclude-dir=.git --exclude-dir=.github --exclude=LICENSE --exclude=NOTICE -F -- "$old" . 2>/dev/null) \
+      | while IFS= read -r f; do
+          sed "s/$(bre_escape "$old")/$name/g" "$root/$f" > "$root/$f.silica-init" && mv "$root/$f.silica-init" "$root/$f"
+        done
+  fi
+  sed 's/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)"[^"]*"/\1"0.1.0"/' "$root/silica.bom" > "$root/silica.bom.silica-init" \
+    && mv "$root/silica.bom.silica-init" "$root/silica.bom"
+  # Not every unzip keeps the executable bit.
+  find "$root" -type f -name '*.sh' -exec chmod +x {} +
+
+  mkdir -p "$dest" || { rm -rf "$tmp"; die "cannot create $dest"; }
+  cp -R "$root/." "$dest/" || { rm -rf "$tmp"; die "cannot write $dest"; }
+  rm -rf "$tmp"
+
+  if [ "$git" = 1 ] && command -v git >/dev/null 2>&1 \
+     && ! git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$dest" init -q && info "initialized a git repository in $dest"
+  fi
+  step Created "extension $name in $dest"
+  cat >&2 <<EOF
+
+Next:
+  cd $dest
+  silica test src                  # run the sample module's tests
+  tools/package.sh                 # build dist/$name.zip, as a release does
+
+Then replace src/example_math.silica with your modules, list them in silica.bom
+[modules].exports, describe them in SPEC.md, and check [package].repository in silica.bom.
+Each merge into main of the GitHub repository is released as $name.zip, which
+\`silica install <owner>/$name\` downloads.
+EOF
+}
+
 main() {
   [ $# -gt 0 ] || { usage; exit 1; }
   SILICA_ARGS=("$@")  # for "Did you mean" suggestions
@@ -2177,6 +2360,7 @@ main() {
     test)                cmd_test "$@" ;;
     compiler)            cmd_compiler "$@" ;;
     install)             cmd_install "$@" ;;
+    init)                cmd_init "$@" ;;
     update)              cmd_update "$@" ;;
     spec)                cmd_spec "$@" ;;
     version|--version)   cmd_version ;;

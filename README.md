@@ -29,7 +29,7 @@ Hello, world!
 ```
 
 - [Install](#install) on macOS (Apple Silicon), Linux on AArch64, or Linux on x86-64
-- [Commands](#commands): `build`, `run`, `test`, `install`, `compiler`, `sildat`, `update`, `version`
+- [Commands](#commands): `build`, `run`, `test`, `install`, `init`, `compiler`, `sildat`, `update`, `version`
 - [Hosts and targets](#hosts-and-targets): `--host` and `--target`
 - [What a build does](#what-a-build-does)
 - [The specification](#the-specification), installed to `~/.silica/spec`; `silica spec` explains it to AI agents
@@ -91,6 +91,7 @@ silica test my_app               # build and run every *_test.silica under a fol
 silica install project-bees      # download the latest release zip of a package into ./ext/project-bees/
 silica install project-bees -v v0.1.0   # that release instead of the latest
 silica install https://example.com/lib.zip   # or any zip, by URL or path
+silica init --extension my-extension   # start a new extension (a library for silica install) from the template
 silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
 silica compiler --build          # also build that compiler from source (seeded with the installed one)
 silica sildat app.log app.sildat --capacity 1048576   # pack a text file into a store backing
@@ -147,6 +148,32 @@ The carrier refuses a backing of any other size. Without `--capacity`, the file 
 | `SILICA_STDLIB` | A folder of library modules (default: `~/.silica/stdlib`, downloaded when first needed) |
 | `SILICA_HOME` | Install root (default: `~/.silica`) |
 | `GITHUB_TOKEN` | Raises the GitHub API rate limit for compiler downloads |
+
+### `silica init --extension`
+
+An extension is a library written in Silica that other projects add with `silica install`. `silica init --extension` starts one from the latest release of the template, [extension-example](https://github.com/Silica-Language-and-Compiler/extension-example):
+
+```bash
+silica init --extension my-extension            # a new folder, ./my-extension/
+silica init --extension . --name sensor-filters # here (an empty folder, or one with only .git)
+silica init --extension my-extension -v v0.1.0  # that release of the template
+silica init --extension my-extension --from ./extension-template.zip   # a template zip, by path or URL
+```
+
+It downloads the template release's `extension-template.zip` (checked against its `.sha256`), unpacks it, and renames the template to the new extension in every text file except the license and the GitHub workflows: `[package].name` in `silica.bom`, the README and `SPEC.md`. The version in `silica.bom` starts at 0.1.0. It then runs `git init`, unless the folder is already in a git repository or `--no-git` is given.
+
+The new project holds:
+
+| Path | What it is |
+| ---- | ---------- |
+| `silica.bom` | The bill of materials: name, version, compilers and targets, exported modules, dependencies, release contents |
+| `SPEC.md` | The library's specification, numbered like the language specification, for people and AI agents. It ships in the release zip |
+| `src/` | A sample module, `example_math.silica`, and its test, `example_math_test.silica` (`silica test src`) |
+| `examples/` | A program that uses the extension through `ext/`, the way its users will |
+| `tools/package.sh` | Builds `dist/<name>.zip` from `silica.bom`, and refuses to ship an exported module that `SPEC.md` does not describe |
+| `.github/workflows/release.yml` | Tests on every platform, then releases each merge into `main` as `<name>.zip`, which `silica install <owner>/<name>` downloads |
+
+`SILICA_TEMPLATE_REPO=owner/name` takes the template from another repository.
 
 ### Library modules
 
