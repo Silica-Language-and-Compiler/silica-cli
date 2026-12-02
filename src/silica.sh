@@ -9,7 +9,8 @@
 #   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
 #   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
-#   silica spec [--path]            where the specification is and how to read it (for AI)
+#   silica spec [--path|--minimal|--section <n>...]
+#                                   where the specification is and how to read it (for AI)
 #   silica version                  show which compiler is in use
 #
 # The compiler binary lives in ~/.silica/bin (override with SILICA_HOME). When it is
@@ -94,6 +95,13 @@ Commands:
                   (see: silica init --help)
   spec            Explain where the language specification is and how to use it
                   (written for AI agents; --path prints just the folder)
+  spec --minimal [<document>]
+                  Print only the section headings of the specification (or of
+                  <document>, a file in ~/.silica/spec) with the line range each covers,
+                  and how to read just the sections you need
+  spec --section <number>... [--doc <document>]
+                  Print just those numbered sections (e.g. 5.2.1 16.3.2), each with its
+                  subsections, from the specification or <document>
   version         Print the compiler in use and the release it came from
   help            Show this message
 
@@ -1245,8 +1253,10 @@ cmd_spec() {
   case "${1:-}" in
     '') ;;
     --path) printf '%s\n' "$SILICA_SPEC_DIR"; [ -f "$SILICA_SPEC_DIR/silica-specification.md" ]; return ;;
-    -h|--help) echo "Usage: silica spec [--path]"; return 0 ;;
-    *) die "unknown option for spec: $1 (expected --path)" ;;
+    --minimal) shift; spec_minimal "$@"; return ;;
+    --section|--sections) shift; spec_section "$@"; return ;;
+    -h|--help) echo "Usage: silica spec [--path | --minimal [<document>] | --section <number>... [--doc <document>]]"; return 0 ;;
+    *) die "unknown option for spec: $1 (expected --path, --minimal or --section)" ;;
   esac
 
   local dir="$SILICA_SPEC_DIR" main_spec="$SILICA_SPEC_DIR/silica-specification.md"
@@ -1298,19 +1308,24 @@ silica-specification.md is large ($lines lines). Search it instead of reading it
 
 ## How to look things up
 
+- Start with the index: every section heading with the line range it covers, small enough to
+  read whole (works for any document here: \`silica spec --minimal <name>\`):
+
+      silica spec --minimal
+
+- Then print only the sections you need, by number, several at once. Each comes with its
+  subsections (\`--doc <name>\` reads another document):
+
+      silica spec --section 5.2.1 16.3.2
+
 - Sections are numbered headings. A compiler error that says \`spec:sect3.6.3\` or
   \`(spec 19.3)\` refers to the heading that starts with that number:
 
-      grep -nE '^#+ 3\\.6\\.3 ' "$main_spec"
+      silica spec --section 3.6.3
 
-  Then read from that line to the next heading of the same level.
 - Error codes (E1009, E2008, ...) are explained in the text, often with examples:
 
       grep -n 'E2008' "$dir"/*.md
-
-- List the table of contents (all section headings):
-
-      grep -nE '^#{2,3} ' "$main_spec"
 
 - Find a keyword or construct across every document:
 
@@ -1347,6 +1362,133 @@ Compile to confirm that code is valid Silica:
 
 A failed build prints the error code and specification section to read next.
 EOF
+}
+
+# `silica spec --minimal [<document>]`: a compact table of contents of one specification
+# document (default silica-specification.md): every heading with the line range its section
+# covers, so an AI agent can read only the sections it needs instead of the whole file.
+# A section runs from its heading to the line before the next heading of the same or a higher
+# level, so a chapter's range includes its subsections. Headings inside fenced code blocks
+# (``` or ~~~) are code, not headings, and are skipped.
+spec_minimal() {
+  [ $# -le 1 ] || die "spec --minimal takes at most one document name"
+  spec_resolve_doc "${1:-}" || return 1
+  local doc="$SPEC_DOC" name="${SPEC_DOC##*/}" lines doc_opt=""
+  [ "$name" = silica-specification.md ] || doc_opt=" --doc ${name%.md}"
+  lines="$(wc -l < "$doc" | tr -d ' ')"
+  cat <<EOF
+# Silica specification index: $name
+
+File: $doc ($lines lines)
+
+Silica is new and unlikely to be in your training data: read the sections you need before
+writing or changing Silica code. Do not read the whole file. Each line below is
+\`<first>-<last> <heading>\`; a section's range includes its subsections. Pick the sections
+relevant to the task and print just those, by number, several at once if needed:
+
+    silica spec --section 5.2.1 16.3.2${doc_opt}
+
+(A compiler error citing \`spec:sect5.2.1\` or \`spec 5.2.1\` works the same way.) For an
+unnumbered heading, print its line range instead:
+
+    sed -n '<first>,<last>p' "$doc"
+
+Other documents: \`silica spec --minimal <name>\`; list them with \`silica spec\`.
+
+## Sections
+
+EOF
+  spec_awk index "" "$doc"
+}
+
+# `silica spec --section <number>... [--doc <document>]`: print the numbered sections (each
+# with its subsections, as --minimal ranges them) in the order asked. A number may be written
+# as a compiler error cites it: 5.2.1, 5.2.1., §5.2.1, sect5.2.1 or spec:sect5.2.1. Each
+# section is preceded by a comment naming the document and lines it came from. Exits 1 when
+# any number has no section (after printing the ones found).
+spec_section() {
+  local nums="" docname=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -d|--doc) [ $# -ge 2 ] || die "spec --section: --doc needs a document name"; docname="$2"; shift 2 ;;
+      --doc=*) docname="${1#--doc=}"; shift ;;
+      -*) die "unknown option for spec --section: $1 (expected --doc)" ;;
+      *) nums="$nums $1"; shift ;;
+    esac
+  done
+  [ -n "$nums" ] || die "spec --section needs at least one section number (e.g. silica spec --section 5.2.1); list them with: silica spec --minimal"
+  spec_resolve_doc "$docname" || return 1
+  spec_awk section "$nums" "$SPEC_DOC"
+}
+
+# Sets SPEC_DOC to the specification document named $1 (default silica-specification.md; a
+# folder and the .md suffix may be left off). Otherwise prints what is wrong and returns 1.
+spec_resolve_doc() {
+  local name="${1:-silica-specification.md}"
+  case "$name" in */*) name="$(basename "$name")" ;; esac
+  case "$name" in *.md) ;; *) name="$name.md" ;; esac
+  SPEC_DOC="$SILICA_SPEC_DIR/$name"
+  [ -f "$SPEC_DOC" ] && return 0
+  if [ ! -f "$SILICA_SPEC_DIR/silica-specification.md" ]; then
+    printf 'Silica specification not installed (expected at %s). Run: silica update\n' "$SILICA_SPEC_DIR"
+  else
+    printf 'No document %s in %s. Documents:\n' "$name" "$SILICA_SPEC_DIR"
+    ls "$SILICA_SPEC_DIR" | sed 's/^/  /'
+  fi
+  return 1
+}
+
+# The one pass over a Markdown document behind --minimal and --section. A section runs from
+# its heading to the line before the next heading of the same or a higher level, so a
+# chapter's range includes its subsections. Headings inside fenced code blocks (``` or ~~~)
+# are code, not headings, and are skipped.
+#   spec_awk index   ""            <doc>   one "<first>-<last> <heading>" line per heading
+#   spec_awk section "<n> <n> ..." <doc>   the text of each numbered section, in that order
+spec_awk() {
+  awk -v mode="$1" -v want="$2" -v docname="${3##*/}" '
+    # "5.2.1" from "5.2.1", "5.2.1.", "§5.2.1", "sect5.2.1" or "spec:sect5.2.1"
+    function norm(x) {
+      sub(/^spec:/, "", x); sub(/^sect/, "", x); sub(/^§/, "", x); sub(/\.+$/, "", x)
+      return x
+    }
+    { line[NR] = $0 }
+    /^ ? ? ?(```|~~~)/ { fence = !fence; next }
+    fence { next }
+    /^#+[ \t]/ {
+      n++; start[n] = NR
+      level[n] = match($0, /[^#]/) - 1
+      text[n] = $0
+      rest = substr($0, level[n] + 1); sub(/^[ \t]+/, "", rest); split(rest, w, /[ \t]/)
+      num[n] = norm(w[1])
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        stop[i] = NR
+        for (j = i + 1; j <= n; j++) if (level[j] <= level[i]) { stop[i] = start[j] - 1; break }
+      }
+      if (mode == "index") {
+        for (i = 1; i <= n; i++) printf "%d-%d %s\n", start[i], stop[i], text[i]
+        exit 0
+      }
+      k = split(want, asked, /[ \t,]+/); missing = 0; shown = 0
+      for (a = 1; a <= k; a++) {
+        if (asked[a] == "") continue
+        target = norm(asked[a]); found = 0
+        for (i = 1; i <= n; i++) {
+          if (num[i] != target || target == "") continue
+          found = 1
+          if (shown++) print ""
+          printf "<!-- %s lines %d-%d -->\n", docname, start[i], stop[i]
+          for (l = start[i]; l <= stop[i]; l++) print line[l]
+        }
+        if (!found) {
+          printf "no section %s in %s; list the sections with: silica spec --minimal\n", asked[a], docname > "/dev/stderr"
+          missing = 1
+        }
+      }
+      exit missing
+    }
+  ' "$3"
 }
 
 cmd_version() {
