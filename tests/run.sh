@@ -414,6 +414,46 @@ expect "install rejects -v for a zip"  1 ""              -- inws install "$work/
 expect "install needs a package"       1 ""              -- inws install
 expect "install rejects a bad name"    1 ""              -- inws install a/b/c
 
+# --- silica init --extension: a new extension from a template zip ---------------------
+
+mkdir -p "$work/tpl/src" "$work/tpl/tools" "$work/tpl/.github/workflows"
+cat > "$work/tpl/silica.bom" <<'EOF'
+[package]
+name = "extension-example"   # the name
+version = "3.4.5"
+repository = "Silica-Language-and-Compiler/extension-example"
+EOF
+printf '# extension-example\n' > "$work/tpl/README.md"
+printf 'if: repo == extension-example\n' > "$work/tpl/.github/workflows/release.yml"
+printf '#!/usr/bin/env bash\n' > "$work/tpl/tools/package.sh"
+printf 'fn helper() -> atom { pure :ok }\n' > "$work/tpl/src/example_math.silica"
+python3 -c 'import os, sys, zipfile
+root, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dest, "w") as z:
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(d, f)
+            z.write(p, os.path.join("extension-example-main", os.path.relpath(p, root)))' \
+  "$work/tpl" "$work/template.zip"
+
+expect "init --extension from a zip"   0 ""              -- inws init --extension my-ext --from "$work/template.zip" --no-git
+new_ext="$work/ws/my-ext"
+grep -q '^name = "my-ext"' "$new_ext/silica.bom" && pass "init renames the package" || fail "init renames the package" "$(cat "$new_ext/silica.bom")"
+grep -q '^version = "0.1.0"' "$new_ext/silica.bom" && pass "init resets the version" || fail "init resets the version"
+grep -q '^# my-ext$' "$new_ext/README.md" && pass "init renames in the README" || fail "init renames in the README"
+grep -q 'extension-example' "$new_ext/.github/workflows/release.yml" && pass "init leaves the workflows alone" || fail "init leaves the workflows alone"
+[ -x "$new_ext/tools/package.sh" ] && pass "init makes scripts executable" || fail "init makes scripts executable"
+[ -f "$new_ext/src/example_math.silica" ] && pass "init strips the zip's top folder" || fail "init strips the zip's top folder"
+[ ! -e "$new_ext/.git" ] && pass "init --no-git skips git" || fail "init --no-git skips git"
+expect "init refuses a non-empty folder" 1 ""            -- inws init --extension my-ext --from "$work/template.zip"
+expect "init needs --extension"        1 ""              -- inws init other
+expect "init --name"                   0 ""              -- inws init --extension named-dir --name other-name --from "$work/template.zip" --no-git
+grep -q '^name = "other-name"' "$work/ws/named-dir/silica.bom" && pass "init --name names the package" || fail "init --name names the package"
+expect "init rejects a bad name"       1 ""              -- inws init --extension "bad name" --from "$work/template.zip"
+expect "init rejects -v with --from"   1 ""              -- inws init --extension v-and-from --from "$work/template.zip" -v 1.0
+expect "init rejects a zip without silica.bom" 1 ""      -- inws init --extension not-tpl --from "$work/examplepkg.zip"
+[ ! -e "$work/ws/not-tpl" ] && pass "init leaves nothing behind on failure" || fail "init leaves nothing behind on failure"
+
 # --- silica test: *_test.silica programs pass when they return :ok (exit 2) -----------
 
 mkdir -p "$work/suite/nested"
