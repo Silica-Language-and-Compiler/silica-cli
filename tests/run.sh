@@ -332,6 +332,73 @@ fi
 expect "spec when not installed fails"  1 ""              -- env SILICA_HOME="$work/empty-home" "$cli" spec
 expect "spec bad option fails"          1 ""              -- "$cli" spec --bogus
 
+# `spec --minimal` lists each heading with the line range its section covers (subsections
+# included), and skips "headings" inside fenced code blocks.
+minhome="$work/minimal-home"
+mkdir -p "$minhome/spec"
+cat > "$minhome/spec/silica-specification.md" <<'EOF'
+# Spec
+## 1. One
+### 1.1 Sub
+```bash
+# not a heading
+```
+## 2. Two
+text
+EOF
+printf '# Extra\nbody\n' > "$minhome/spec/extra.md"
+min_out="$(env SILICA_HOME="$minhome" "$cli" spec --minimal 2>&1)"
+if printf '%s\n' "$min_out" | grep -qx '1-8 # Spec' \
+   && printf '%s\n' "$min_out" | grep -qx '2-6 ## 1. One' \
+   && printf '%s\n' "$min_out" | grep -qx '3-6 ### 1.1 Sub' \
+   && printf '%s\n' "$min_out" | grep -qx '7-8 ## 2. Two' \
+   && ! printf '%s\n' "$min_out" | grep -q 'not a heading'; then
+  pass "spec --minimal lists sections with line ranges"
+else
+  fail "spec --minimal lists sections with line ranges" "$min_out"
+fi
+if env SILICA_HOME="$minhome" "$cli" spec --minimal extra 2>&1 | grep -qx '1-2 # Extra'; then
+  pass "spec --minimal <document>"
+else
+  fail "spec --minimal <document>"
+fi
+expect "spec --minimal missing document fails" 1 ""       -- env SILICA_HOME="$minhome" "$cli" spec --minimal nope
+expect "spec --minimal when not installed fails" 1 ""     -- env SILICA_HOME="$work/empty-home" "$cli" spec --minimal
+if printf '%s\n' "$min_out" | grep -qF 'silica spec --section'; then
+  pass "spec --minimal explains --section"
+else
+  fail "spec --minimal explains --section" "$min_out"
+fi
+if printf '%s\n' "$spec_out" | grep -qF 'silica spec --minimal' && printf '%s\n' "$spec_out" | grep -qF 'silica spec --section'; then
+  pass "spec guide explains --minimal and --section"
+else
+  fail "spec guide explains --minimal and --section"
+fi
+
+# `spec --section` prints the numbered sections asked for, each with its subsections, in order.
+expect "spec --section"                 0 "<!-- silica-specification.md lines 3-6 -->
+### 1.1 Sub
+\`\`\`bash
+# not a heading
+\`\`\`
+
+<!-- silica-specification.md lines 7-8 -->
+## 2. Two
+text" -- env SILICA_HOME="$minhome" "$cli" spec --section 1.1 spec:sect2
+expect "spec --section includes subsections" 0 "<!-- silica-specification.md lines 2-6 -->
+## 1. One
+### 1.1 Sub
+\`\`\`bash
+# not a heading
+\`\`\`" -- env SILICA_HOME="$minhome" "$cli" spec --section '§1.'
+printf '# Extra\n## 4. Four\nbody\n' > "$minhome/spec/extra.md"
+expect "spec --section --doc"           0 "<!-- extra.md lines 2-3 -->
+## 4. Four
+body"                                           -- env SILICA_HOME="$minhome" "$cli" spec --section 4 --doc extra
+expect "spec --section unknown number fails" 1 ""         -- env SILICA_HOME="$minhome" "$cli" spec --section 9.9
+expect "spec --section needs a number"  1 ""              -- env SILICA_HOME="$minhome" "$cli" spec --section
+expect "spec --section bad option fails" 1 ""             -- env SILICA_HOME="$minhome" "$cli" spec --section 1 --bogus
+
 if [ -n "$(find "$work/single" -name '*.sams' -not -path '*/.silica-build/*')" ]; then
   fail "source tree stays clean" "compiler output found outside .silica-build"
 else
