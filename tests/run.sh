@@ -513,13 +513,38 @@ grep -q 'extension-example' "$new_ext/.github/workflows/release.yml" && pass "in
 [ -f "$new_ext/src/example_math.silica" ] && pass "init strips the zip's top folder" || fail "init strips the zip's top folder"
 [ ! -e "$new_ext/.git" ] && pass "init --no-git skips git" || fail "init --no-git skips git"
 expect "init refuses a non-empty folder" 1 ""            -- inws init --extension my-ext --from "$work/template.zip"
-expect "init needs --extension"        1 ""              -- inws init other
 expect "init --name"                   0 ""              -- inws init --extension named-dir --name other-name --from "$work/template.zip" --no-git
 grep -q '^name = "other-name"' "$work/ws/named-dir/silica.bom" && pass "init --name names the package" || fail "init --name names the package"
 expect "init rejects a bad name"       1 ""              -- inws init --extension "bad name" --from "$work/template.zip"
 expect "init rejects -v with --from"   1 ""              -- inws init --extension v-and-from --from "$work/template.zip" -v 1.0
 expect "init rejects a zip without silica.bom" 1 ""      -- inws init --extension not-tpl --from "$work/examplepkg.zip"
 [ ! -e "$work/ws/not-tpl" ] && pass "init leaves nothing behind on failure" || fail "init leaves nothing behind on failure"
+
+# --- silica init: a new project, with AI agent skills ------------------------------------
+
+mkdir -p "$work/ws/plain"
+expect "init with no arguments"        0 ""              -- sh -c 'cd "$1/ws/plain" && "$2" init --no-git' _ "$work" "$cli"
+proj="$work/ws/plain"
+for f in main.silica calc.silica calc_test.silica README.md .gitignore AGENTS.md CLAUDE.md \
+         .claude/commands/silica/implement.md .claude/commands/silica/debug.md .claude/commands/silica/test.md \
+         .agents/skills/silica-implement/SKILL.md .agents/skills/silica-debug/SKILL.md .agents/skills/silica-test/SKILL.md \
+         .grok/skills/silica-implement/SKILL.md .grok/skills/silica-debug/SKILL.md .grok/skills/silica-test/SKILL.md; do
+  [ -s "$proj/$f" ] || fail "init writes $f"
+done
+pass "init writes the project and the skills"
+grep -q 'Hello from plain!' "$proj/main.silica" && pass "init names the project after the folder" || fail "init names the project after the folder"
+grep -q '^name: silica-debug$' "$proj/.agents/skills/silica-debug/SKILL.md" && pass "init names the Codex skills" || fail "init names the Codex skills"
+grep -q 'silica spec --section' "$proj/.claude/commands/silica/debug.md" && grep -q '^\$ARGUMENTS$' "$proj/.claude/commands/silica/debug.md" \
+  && pass "init writes the Claude commands" || fail "init writes the Claude commands"
+expect "init project builds and runs"  2 ""              -- "$cli" run "$proj"
+expect "init project's test passes"    0 ""              -- "$cli" test "$proj"
+expect "init refuses to overwrite"     1 ""              -- inws init plain
+expect "init into a new folder, --no-skills" 0 ""        -- inws init new-proj --name other --no-skills --no-git
+[ -f "$work/ws/new-proj/main.silica" ] && [ ! -e "$work/ws/new-proj/.claude" ] && [ ! -e "$work/ws/new-proj/AGENTS.md" ] \
+  && pass "init --no-skills leaves the skills out" || fail "init --no-skills leaves the skills out"
+grep -q '^# other$' "$work/ws/new-proj/README.md" && pass "init --name names the project" || fail "init --name names the project"
+expect "init rejects --from for a project" 1 ""          -- inws init from-proj --from "$work/template.zip"
+expect "init rejects --no-skills for an extension" 1 ""  -- inws init --extension x --no-skills --from "$work/template.zip"
 
 # --- silica test: *_test.silica programs pass when they return :ok (exit 2) -----------
 

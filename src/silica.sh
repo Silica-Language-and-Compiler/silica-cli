@@ -7,6 +7,7 @@
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
 #   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
+#   silica init [dir]               start a new project, with AI agent skills
 #   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
 #   silica spec [--path|--minimal|--section <n>...]
@@ -88,6 +89,10 @@ Commands:
                   owner/name. A .zip URL (http, https, file) or a path to a zip works too.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
+  init [<folder>]
+                  Create a new project in <folder> (default: here): main.silica, a
+                  module and its test, README.md, AGENTS.md, and skills for Claude Code,
+                  Codex and Grok (implement, debug, test; see: silica init --help)
   init --extension [<folder>]
                   Create a new extension (a library for `silica install`) in <folder>
                   (default: here) from the latest extension template release: sample
@@ -137,6 +142,7 @@ Examples:
   silica compiler --build
   silica install project-bees
   silica install project-bees -v v0.1.0
+  silica init
   silica init --extension my-extension
 EOF
 }
@@ -2363,7 +2369,33 @@ bre_escape() { printf '%s' "$1" | sed 's/[][\.*^$/]/\\&/g'; }
 
 init_help() {
   cat <<'EOF'
-Usage: silica init --extension [<folder>] [options]
+Usage: silica init [<folder>] [options]
+       silica init --extension [<folder>] [options]
+
+silica init creates a new Silica project in <folder> (default: the current folder). It
+writes no file that is already there, so it can be run in a folder that holds other files;
+it stops before writing anything when one of its files exists. The project gets:
+
+  main.silica              the program (`silica run .`)
+  calc.silica              a sample module, used by main.silica
+  calc_test.silica         its test (`silica test .`)
+  README.md, .gitignore
+  AGENTS.md, CLAUDE.md     how AI agents should work on Silica code
+  .claude/commands/silica/ Claude Code: /silica:implement, /silica:debug, /silica:test
+  .agents/skills/          Codex: $silica-implement, $silica-debug, $silica-test
+  .grok/skills/            Grok: /silica-implement, /silica-debug, /silica-test
+
+The skills make agents look things up with `silica spec` instead of guessing: implement
+reads the sections a change needs before writing code, debug looks up each compiler error
+code and cited section, and test writes *_test.silica programs.
+
+Options for a project:
+  --name <name>          Name the project <name> instead of after the folder
+  --no-skills            Leave out AGENTS.md, CLAUDE.md and the agent skills
+  --no-git               Do not run `git init` in the new folder
+  -h, --help             Show this message
+
+silica init --extension instead creates an extension, as below.
 
 Creates a new Silica extension (a library that projects add with `silica install`) in <folder>,
 from the latest release of the extension template (Silica-Language-and-Compiler/extension-example).
@@ -2375,7 +2407,7 @@ The project gets a sample module (src/example_math.silica) and its test, SPEC.md
 specification users and AI agents read), silica.bom (the bill of materials), an example program,
 tools/package.sh, and a GitHub workflow that tests every push and releases each merge into main.
 
-Options:
+Options for an extension:
   --name <name>          Name the extension <name> instead of after the folder
   -v, --version <ver>    Use that release of the template instead of the latest
   --from <zip>           Use this template zip (an http, https or file URL, or a path) instead
@@ -2386,6 +2418,8 @@ Environment:
   SILICA_TEMPLATE_REPO   The template's GitHub repository (owner/name)
 
 Examples:
+  silica init
+  silica init my-app --no-git
   silica init --extension my-extension
   silica init --extension . --name sensor-filters
   silica init --extension my-extension -v v0.1.0
@@ -2393,7 +2427,7 @@ EOF
 }
 
 cmd_init() {
-  local kind="" dest="" name="" version="" from="" git=1 tmp root entry entries old want got f
+  local kind="" dest="" name="" version="" from="" git=1 skills=1 tmp root entry entries old want got f
   while [ $# -gt 0 ]; do
     case "$1" in
       --extension) kind=extension; shift ;;
@@ -2404,12 +2438,18 @@ cmd_init() {
       --from) [ $# -ge 2 ] || die "$1 needs a zip URL or path"; from="$2"; shift 2 ;;
       --from=*) from="${1#--from=}"; shift ;;
       --no-git) git=0; shift ;;
+      --no-skills) skills=0; shift ;;
       -h|--help) init_help; exit 0 ;;
       -*) die "unknown option: $1 (see: silica init --help)" ;;
       *) [ -z "$dest" ] || die "unexpected argument: $1"; dest="$1"; shift ;;
     esac
   done
-  [ "$kind" = extension ] || die "silica init needs --extension (the only kind of project it makes so far; see: silica init --help)"
+  if [ "$kind" != extension ]; then
+    [ -z "$from" ] && [ -z "$version" ] || die "--from and -v apply to silica init --extension"
+    init_project "${dest:-.}" "$name" "$git" "$skills"
+    return
+  fi
+  [ "$skills" = 1 ] || die "--no-skills applies to a project, not to silica init --extension"
   [ -z "$from" ] || [ -z "$version" ] || die "-v applies to a release of the template, not to --from"
   dest="${dest:-.}"
 
@@ -2490,6 +2530,475 @@ Then replace src/example_math.silica with your modules, list them in silica.bom
 Each merge into main of the GitHub repository is released as $name.zip, which
 \`silica install <owner>/$name\` downloads.
 EOF
+}
+
+# ---------------------------------------------------------------------------
+# silica init: a new project, with skills that teach AI agents to work from the specification
+#
+# The skills are written once (skill_body) and wrapped for each agent:
+#   Claude Code  .claude/commands/silica/<skill>.md    → /silica:<skill>
+#   Codex        .agents/skills/silica-<skill>/SKILL.md → $silica-<skill>
+#   Grok         .grok/skills/silica-<skill>/SKILL.md   → /silica-<skill>
+# Codex and Grok document no colon in a skill name, so theirs use a hyphen.
+
+SILICA_SKILLS="implement debug test"
+
+skill_description() { # skill_description <skill>
+  case "$1" in
+    implement) echo "Implement a feature or change in this Silica project, reading the Silica specification (silica spec) for every construct before writing code, then building and testing it." ;;
+    debug)     echo "Fix Silica compiler errors: look up each error code (E1055, E2008, ...) and cited section (spec:sect3.6.3) with silica spec, then correct the code and rebuild until it compiles." ;;
+    test)      echo "Write Silica tests: *_test.silica programs whose main returns :ok, run with silica test, covering normal cases, edge cases and failures of the code under test." ;;
+  esac
+}
+
+skill_hint() { # skill_hint <skill>: what the user passes after the command
+  case "$1" in
+    implement) echo "<what to implement>" ;;
+    debug)     echo "[file, folder or pasted error]" ;;
+    test)      echo "[module or function to test]" ;;
+  esac
+}
+
+# The instructions of a skill, the same for every agent.
+skill_body() { # skill_body <skill>
+  case "$1" in
+    implement) cat <<'EOF'
+# Implement a change in Silica
+
+Silica is a new language and is unlikely to be in your training data. Do not write Silica from
+memory or by analogy with Rust, Haskell, Erlang or any other language: every construct you use
+must come from the specification. The compiler is strict: it rejects unused bindings, redundant
+work, missing catch-all arms and effects that are not declared.
+
+## 1. Understand the task
+
+Restate what is to be built in one or two sentences. Read the files it touches (start with
+main.silica and any module it `use`s) and the project's existing tests (*_test.silica). If the
+request is ambiguous in a way that changes the design, ask before writing code.
+
+## 2. Read the specification first
+
+    silica spec --minimal
+
+prints every section heading of the specification with its line range. Pick the sections the
+change needs (functions, types, records, `case`, effects and `sequence proc`, modules and
+`export`/`use`, actors, regions, the standard library, ...) and print just those, several at
+once:
+
+    silica spec --section 5.2.1 16.3.2
+
+Also read the compiler's extra rules, the patterns it rejects even though they parse:
+
+    silica spec --minimal silica-specification-additional
+    silica spec --section <n> --doc silica-specification-additional
+
+To find a construct or keyword anywhere: `grep -n '<word>' "$(silica spec --path)"/*.md`.
+Run `silica spec` (no options) for the full guide to the documents.
+
+Keep a short list of the section numbers you relied on; cite them in your summary.
+
+## 3. Write the code
+
+- Follow the style of the existing code and the examples in the sections you read.
+- A module is a file: `calc.silica` is the module `calc`. Export what other files use with
+  `export name/arity;`, import with `use calc;`, call as `calc@name(...)`.
+- Effects (printing, I/O) happen only inside `sequence proc[...] ... produces ... end` blocks
+  with the effects declared; keep the rest of the code pure.
+- Every binding is used, or bound as `_`. A `case` over an integer or `string` ends with a
+  catch-all arm.
+- Prefer small functions that return a result the caller can check over code that can crash.
+
+## 4. Build, fix, repeat
+
+    silica build .
+
+If it fails, follow the debug procedure: the error prints a code (E1055) and a section
+(`See specification: spec:sect3`). Look both up before changing anything:
+
+    silica spec --section 3
+    grep -n 'E1055' "$(silica spec --path)"/*.md
+
+Fix the cause the specification describes; never silence an error by deleting behaviour the
+task needs. Rebuild until it compiles.
+
+## 5. Test
+
+Add or update *_test.silica programs for the new behaviour (see the test skill: each test's
+`main` returns `:ok` when every check passes), then run:
+
+    silica test .
+    silica run .
+
+## 6. Report
+
+Summarise what changed (files and functions), the specification sections used, and the build
+and test results. Say plainly if anything does not build or a test fails.
+EOF
+    ;;
+    debug) cat <<'EOF'
+# Debug Silica compiler errors
+
+Fix errors from the specification, not from guesses: every Silica compiler error carries an
+error code and points at the section of the specification that explains it.
+
+## 1. Get the error
+
+If the user pasted an error, start from it. Otherwise build the project (or the file or
+folder named) and capture the output:
+
+    silica build .            # or: silica build path/to/file.silica
+    silica test .             # when a test fails to build or returns something other than :ok
+
+A compile error looks like this:
+
+    ❌ Compilation error:
+    ParseError error at
+    main.silica
+     line: 2
+     column: 5
+    E1055
+
+    unused variable 'x' in this scope; use it, pass it to a function, return it, or bind it as '_'
+    See specification: spec:sect3
+
+Note the file, line and column, the error code (E followed by four digits), the message and
+the cited section (`spec:sect3`, `spec:sect3.6.3` or `(spec 19.3)`). The full log is at the
+path printed after `full log:`; read it with `silica build -v` when the summary is not enough.
+
+## 2. Look it up
+
+Print the cited section (any spelling the compiler uses works):
+
+    silica spec --section 3.6.3
+
+Find every place the error code is explained, often with an example of the wrong and the
+right code:
+
+    grep -n 'E1055' "$(silica spec --path)"/*.md
+
+then print the section around each hit. `silica spec --minimal` gives every section's line
+range, so you can match a hit's line number to its section and run
+`silica spec --section <n>`. Check the compiler's extra rules too:
+
+    grep -n 'E1055' "$(silica spec --path)/silica-specification-additional.md"
+
+## 3. Fix
+
+- Read the code at the reported line and column (and the lines before it: a parse error is
+  often caused just earlier).
+- Change the code to what the specification prescribes. Keep the behaviour the code is meant
+  to have: do not delete code, or bind a needed value as `_`, only to make an error go away.
+- When an error is unclear, reduce it: copy the failing function into a scratch .silica file
+  and build that alone.
+
+## 4. Rebuild until clean
+
+Rebuild after each fix. Errors are reported one at a time, so a fix often reveals the next
+one; repeat steps 1–3 for each. Finish by running `silica test .` when the project has tests.
+
+## 5. Report
+
+For each error: the code, the location, the specification section that explains it, and the
+fix. Then the final build and test result.
+EOF
+    ;;
+    test) cat <<'EOF'
+# Write Silica tests
+
+A Silica test is a program: a file whose name ends in `_test.silica`, with its own
+`fn main() -> atom`. The test passes when `main` returns `:ok` (exit status 2). `silica test`
+builds and runs every *_test.silica file under a folder; ordinary builds leave them out.
+
+    silica test .                     # every test in the project
+    silica test calc_test.silica      # one test
+
+## 1. Know what to test
+
+Read the module or function the user named (or the whole project when none is named): its
+exported functions (`export name/arity;`), their types and their comments. Check how the
+existing *_test.silica files are written and follow them. Look up anything you are unsure of
+before writing it:
+
+    silica spec --minimal
+    silica spec --section <n>
+
+## 2. Write the test
+
+Put the test next to the module it tests, named after it: `calc.silica` → `calc_test.silica`.
+Use this shape, which reports every failing check by name:
+
+    use calc;
+
+    fn check(name: string, ok: boolean) -> boolean {
+        case ok of {
+            true -> true;
+            false -> {
+                sequence proc[device_io]
+                    _: atom <- print("FAIL ");
+                    _: atom <- println(name)
+                produces
+                    pure false
+                end
+            }
+        }
+    }
+
+    fn main() -> atom {
+        a1: boolean <- check("add", calc@add(2, 3) == 5);
+        a2: boolean <- check("add negative", calc@add(0 - 2, 2) == 0);
+        case a1 and a2 of {
+            true -> :ok;
+            false -> :fail
+        }
+    }
+
+Every check is bound and combined in the final `case`, so none is skipped (the compiler
+rejects unused bindings). For a function that returns a tuple or record, write a small helper
+that destructures it and returns a boolean, as `check` does.
+
+## 3. Cover
+
+- Normal inputs, with expected values worked out by hand (not by calling the code under test).
+- Edges: zero, negative numbers, the ends of a range, empty strings and lists, the largest
+  and smallest values of the type.
+- Failure paths: inputs the function refuses, and the value it returns for them.
+- One behaviour per check, with a name that says what broke.
+
+## 4. Run
+
+    silica test .
+
+A test that does not build is a failure: fix it with the debug procedure (look up the error
+code and cited section with `silica spec --section`). If a test fails because the code under
+test is wrong, report it; do not change the expected value to match the bug.
+
+## 5. Report
+
+List the tests added, what each covers, and the `silica test` summary (passed / failed).
+EOF
+    ;;
+  esac
+}
+
+# The project's files. @NAME@ becomes the project's name.
+project_file() { # project_file <path>
+  case "$1" in
+    main.silica) cat <<'EOF'
+// @NAME@: the program. `silica run .` builds and runs it.
+//
+// Printing is a device_io effect, so it happens inside a `sequence proc[device_io]` block.
+// main returns :ok, whose atom index (2) becomes the process exit status.
+
+use calc;
+
+fn main() -> atom {
+    sequence proc[device_io]
+        _: atom <- println("Hello from @NAME@!");
+        _: atom <- print("2 + 3 = ");
+        _: atom <- print_int64(calc@add(2, 3));
+        _: atom <- println("");
+        _: atom <- print("clamp(250, 0, 100) = ");
+        _: atom <- print_int64(calc@clamp(250, 0, 100));
+        _: atom <- println("")
+    produces
+        pure :ok
+    end
+}
+EOF
+    ;;
+    calc.silica) cat <<'EOF'
+// calc: a small module of pure integer functions. A file is a module: other files `use calc;`
+// and call what it exports as calc@add(...). Replace it with your own modules.
+
+export add/2;
+export clamp/3;
+
+// a + b.
+fn add(a: int64, b: int64) -> int64 {
+    a + b
+}
+
+// x, limited to the range lo..hi (both ends included). When lo > hi the result is lo.
+fn clamp(x: int64, lo: int64, hi: int64) -> int64 {
+    case x < lo of {
+        true -> lo;
+        false -> case x > hi of {
+            true -> case hi < lo of {
+                true -> lo;
+                false -> hi
+            };
+            false -> x
+        }
+    }
+}
+EOF
+    ;;
+    calc_test.silica) cat <<'EOF'
+// Tests for calc. `silica test .` builds and runs every *_test.silica file in the project; a
+// test passes when its main returns :ok.
+
+use calc;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn main() -> atom {
+    a1: boolean <- check("add", calc@add(2, 3) == 5);
+    a2: boolean <- check("add negative", calc@add(0 - 2, 2) == 0);
+    c1: boolean <- check("clamp below", calc@clamp(0 - 5, 0, 10) == 0);
+    c2: boolean <- check("clamp above", calc@clamp(15, 0, 10) == 10);
+    c3: boolean <- check("clamp inside", calc@clamp(7, 0, 10) == 7);
+    c4: boolean <- check("clamp empty range", calc@clamp(5, 10, 0) == 10);
+    case a1 and a2 and c1 and c2 and c3 and c4 of {
+        true -> :ok;
+        false -> :fail
+    }
+}
+EOF
+    ;;
+    README.md) cat <<'EOF'
+# @NAME@
+
+A [Silica](https://github.com/Silica-Language-and-Compiler/silica) project.
+
+    silica run .      # build and run main.silica
+    silica test .     # build and run every *_test.silica program
+    silica build .    # build only (output in .silica-build/)
+
+The language specification is installed with the compiler: `silica spec` explains how to
+read it, `silica spec --minimal` lists its sections, and `silica spec --section <n>` prints one.
+EOF
+    ;;
+    .gitignore) cat <<'EOF'
+# Build output of `silica build`, `silica run` and `silica test`
+.silica-build/
+.DS_Store
+EOF
+    ;;
+    AGENTS.md) cat <<'EOF'
+# @NAME@: notes for AI agents
+
+This is a project in Silica, a memory-safe functional systems language with explicit effects,
+actors and region-based memory. Silica is new and unlikely to be in your training data: do not
+guess its syntax. Before writing, changing or reviewing Silica code, read the relevant parts of
+the specification with the `silica` command:
+
+    silica spec                      # how the specification is organised
+    silica spec --minimal            # every section heading with its line range
+    silica spec --section 5.2.1      # print one section (several numbers at once work)
+
+Build and test:
+
+    silica build .
+    silica run .
+    silica test .                    # every *_test.silica; a test passes when main returns :ok
+
+Compiler errors print a code (E1055) and a section (`See specification: spec:sect3`): look up
+both (`silica spec --section 3`, `grep -n E1055 "$(silica spec --path)"/*.md`) before fixing.
+
+Skills in this project (Claude Code `/silica:<name>`, Codex `$silica-<name>`, Grok
+`/silica-<name>`):
+
+- implement: implement a change, reading the specification first, then build and test
+- debug: look up compiler errors in the specification and fix them
+- test: write *_test.silica tests
+
+Layout: main.silica is the program; every other .silica file is a module (`calc.silica` is
+`calc`, used with `use calc;` and `calc@add(...)`); *_test.silica files are tests.
+EOF
+    ;;
+    CLAUDE.md) cat <<'EOF'
+@AGENTS.md
+EOF
+    ;;
+  esac
+}
+
+# Writes one agent's copy of a skill to <path>.
+write_skill() { # write_skill claude|codex|grok <skill> <path>
+  local agent="$1" skill="$2" path="$3"
+  mkdir -p "$(dirname "$path")" || return 1
+  {
+    printf -- '---\n'
+    case "$agent" in
+      claude)
+        printf 'description: "%s"\n' "$(skill_description "$skill")"
+        printf 'argument-hint: "%s"\n' "$(skill_hint "$skill")" ;;
+      codex|grok)
+        printf 'name: silica-%s\n' "$skill"
+        printf 'description: "%s"\n' "$(skill_description "$skill")" ;;
+    esac
+    printf -- '---\n\n'
+    skill_body "$skill"
+    # Claude Code substitutes what the user typed after the command; the others pass it along
+    # as part of the conversation.
+    if [ "$agent" = claude ]; then printf '\n## The request\n\n$ARGUMENTS\n'; fi
+  } > "$path"
+}
+
+init_project() { # init_project <folder> <name-or-empty> <git 0|1> <skills 0|1>
+  local dest="$1" name="$2" git="$3" skills="$4" files f skill clash=""
+  if [ -e "$dest" ] && [ ! -d "$dest" ]; then die "$dest exists and is not a folder"; fi
+  if [ -z "$name" ]; then
+    if [ -d "$dest" ]; then name="$(basename "$(abs_path "$dest")")"; else name="$(basename "$dest")"; fi
+  fi
+  valid_name "$name" || die "\"$name\" cannot name a project: use letters, digits, - _ . (or pass --name)"
+
+  files="main.silica calc.silica calc_test.silica README.md .gitignore"
+  if [ "$skills" = 1 ]; then
+    files="$files AGENTS.md CLAUDE.md"
+    for skill in $SILICA_SKILLS; do
+      files="$files .claude/commands/silica/$skill.md .agents/skills/silica-$skill/SKILL.md .grok/skills/silica-$skill/SKILL.md"
+    done
+  fi
+  # Nothing is overwritten: stop before writing anything when one of the files exists.
+  for f in $files; do
+    [ -e "$dest/$f" ] && clash="$clash
+  $f"
+  done
+  [ -z "$clash" ] || die "$dest already has files that silica init would write:$clash"
+
+  mkdir -p "$dest" || die "cannot create $dest"
+  for f in $files; do
+    case "$f" in
+      .claude/commands/silica/*)   skill="${f##*/}"; write_skill claude "${skill%.md}" "$dest/$f" ;;
+      .agents/skills/*)            skill="${f#.agents/skills/silica-}"; write_skill codex "${skill%%/*}" "$dest/$f" ;;
+      .grok/skills/*)              skill="${f#.grok/skills/silica-}"; write_skill grok "${skill%%/*}" "$dest/$f" ;;
+      *) project_file "$f" | sed "s/@NAME@/$name/g" > "$dest/$f" ;;
+    esac || die "cannot write $dest/$f"
+  done
+
+  if [ "$git" = 1 ] && command -v git >/dev/null 2>&1 \
+     && ! git -C "$dest" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git -C "$dest" init -q && info "initialized a git repository in $dest"
+  fi
+  step Created "project $name in $dest"
+  {
+    printf '\nNext:\n'
+    [ "$dest" = . ] || printf '  cd %s\n' "$dest"
+    printf '  silica run .                     # build and run main.silica\n'
+    printf '  silica test .                    # run calc_test.silica\n'
+    if [ "$skills" = 1 ]; then
+      cat <<'EOF'
+
+AI agent skills (each reads the specification with `silica spec` instead of guessing):
+  Claude Code  /silica:implement  /silica:debug  /silica:test
+  Codex        $silica-implement  $silica-debug  $silica-test
+  Grok         /silica-implement  /silica-debug  /silica-test
+EOF
+    fi
+  } >&2
 }
 
 main() {

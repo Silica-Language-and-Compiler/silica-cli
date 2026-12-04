@@ -91,6 +91,7 @@ silica test my_app               # build and run every *_test.silica under a fol
 silica install project-bees      # download the latest release zip of a package into ./ext/project-bees/
 silica install project-bees -v v0.1.0   # that release instead of the latest
 silica install https://example.com/lib.zip   # or any zip, by URL or path
+silica init                      # start a new project here, with AI agent skills
 silica init --extension my-extension   # start a new extension (a library for silica install) from the template
 silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
 silica compiler --build          # also build that compiler from source (seeded with the installed one)
@@ -148,6 +149,28 @@ The carrier refuses a backing of any other size. Without `--capacity`, the file 
 | `SILICA_STDLIB` | A folder of library modules (default: `~/.silica/stdlib`, downloaded when first needed) |
 | `SILICA_HOME` | Install root (default: `~/.silica`) |
 | `GITHUB_TOKEN` | Raises the GitHub API rate limit for compiler downloads |
+
+### `silica init`
+
+`silica init` starts a new project in the current folder (or `silica init <folder>`; `--name` names it differently). It never overwrites a file: when one of the files it would write already exists, it stops before writing anything. It runs `git init` unless the folder is already in a git repository or `--no-git` is given.
+
+| Path | What it is |
+| ---- | ---------- |
+| `main.silica` | The program: `silica run .` |
+| `calc.silica`, `calc_test.silica` | A sample module and its test: `silica test .` |
+| `README.md`, `.gitignore` | Build commands; ignores `.silica-build/` |
+| `AGENTS.md`, `CLAUDE.md` | How AI agents should work on Silica code: read the specification with `silica spec` first (`CLAUDE.md` imports `AGENTS.md`) |
+| `.claude/commands/silica/` | Claude Code skills `/silica:implement`, `/silica:debug`, `/silica:test` |
+| `.agents/skills/silica-*/` | The same skills for Codex: `$silica-implement`, `$silica-debug`, `$silica-test` |
+| `.grok/skills/silica-*/` | The same skills for Grok: `/silica-implement`, `/silica-debug`, `/silica-test` |
+
+The skills hold the same instructions for every agent:
+
+- **implement** reads the sections a change needs (`silica spec --minimal`, then `silica spec --section <n>...`) before writing any code, then builds, fixes and tests it.
+- **debug** builds, takes each compiler error's code (`E1055`) and cited section (`spec:sect3`), looks both up (`silica spec --section 3`, `grep -n E1055` across the specification), and fixes the code until it compiles.
+- **test** writes `*_test.silica` programs whose `main` returns `:ok`, covering normal, edge and failure cases, and runs `silica test .`.
+
+`--no-skills` leaves out `AGENTS.md`, `CLAUDE.md` and the skills. Codex and Grok do not document colons in skill names, so their skills use a hyphen.
 
 ### `silica init --extension`
 
