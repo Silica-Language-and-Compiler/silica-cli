@@ -96,6 +96,7 @@ silica init --extension my-extension   # start a new extension (a library for si
 silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
 silica compiler --build          # also build that compiler from source (seeded with the installed one)
 silica sildat app.log app.sildat --capacity 1048576   # pack a text file into a store backing
+silica sildat logs/ backings/                          # pack every file under logs/ into backings/
 silica update                    # update the CLI itself, every installed compiler, the specification and stdlib
 silica update --golden           # install golden assembly from a Trials run into a silica checkout's trials/
 silica spec                      # where the specification is and how to use it (for AI agents)
@@ -142,6 +143,16 @@ carried_on log: (:store) (:backing, "app.sildat", 1048576, :stop);
 ```
 
 The carrier refuses a backing of any other size. Without `--capacity`, the file is the smallest multiple of 4096 that holds the lines, and the command prints that size. `--schema N` stores the lines under another schema version (0 to 65535). A line longer than 4051 bytes does not fit in one record. This command needs `python3`. The output file is replaced.
+
+**Files or directories.** The input can be a file or a directory, and so can the output:
+
+```bash
+silica sildat app.log app.sildat      # file to file
+silica sildat app.log backings/       # file into an existing directory: backings/app.sildat
+silica sildat logs/ backings/         # every file under logs/, subfolders kept
+```
+
+A file written into a directory is named after the input with its extension replaced: `logs/web/access.log` becomes `backings/web/access.sildat`. The output directory is created if it is missing. Hidden files and folders, and files already named `*.sildat`, are skipped. If two inputs would land on the same name (`app.log` and `app.txt`), the command stops before writing anything. `--capacity` applies to every backing; without it, each one gets its own smallest size, printed per file.
 
 | Variable | Effect |
 | -------- | ------ |

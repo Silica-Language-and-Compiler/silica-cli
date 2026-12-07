@@ -3,7 +3,7 @@
 #
 #   silica build <file-or-folder>   compile, assemble and link an executable
 #   silica run   <file-or-folder>   build, then execute it
-#   silica sildat <in> <out>        pack a text file into a Silica store backing
+#   silica sildat <in> <out>        pack a text file (or a folder of them) into Silica store backings
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
 #   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
@@ -73,9 +73,11 @@ Commands:
                   (see: silica update --help).
   sildat <in> <out>
                   Pack <in> into a Silica store backing at <out>: one record per
-                  non-empty line, the line as a string. --capacity must match the
-                  program's (:backing) link (default: the smallest multiple of 4096
-                  that holds the lines). Needs python3.
+                  non-empty line, the line as a string. <in> may be a file or a
+                  directory; with a directory (or when <out> is one), each file
+                  becomes <out>/<name>.sildat, subfolders kept. --capacity must
+                  match the program's (:backing) link (default: the smallest
+                  multiple of 4096 that holds the lines). Needs python3.
   test <path>     Build and run every test under <path>: each file whose name ends in
                   _test.silica (a single .silica file is a test). A test passes when
                   its main returns :ok (exit status 2). -v and --rebuild as for build.
@@ -138,6 +140,7 @@ Examples:
   silica build my_app --target linux-aarch64
   silica build my_app --target ESP32_S3_raw
   silica sildat app.log app.sildat --capacity 1048576
+  silica sildat logs/ backings/
   silica test my_app/
   silica compiler --build
   silica install project-bees
@@ -1529,7 +1532,7 @@ cmd_version() {
   echo "platform: $(host_platform)"
 }
 
-# `silica sildat [--capacity BYTES] [--schema N] <in-file> <out-file>`
+# `silica sildat [--capacity BYTES] [--schema N] <in> <out>`
 #
 # Writes the on-medium form of a (:store) (:backing) (transport_serialization_design.md
 # §6.8.3, §6.8.4, storelog.silica): 4096-byte blocks, a 16-byte header, then records of
@@ -1537,6 +1540,10 @@ cmd_version() {
 # :storage frame: format id 1 (:etf), a schema version, and the ETF encoding of the line
 # as a byte string. The file is exactly --capacity bytes, because the carrier refuses a
 # backing of any other size. python3 does the packing; the CLI has no other use for it.
+#
+# <in> is a file or a directory. A file is packed to <out>, or to <out>/<name>.sildat
+# when <out> is a directory. A directory is packed file by file into the directory
+# <out>, keeping its subfolders: a/b/app.log becomes <out>/a/b/app.sildat.
 cmd_sildat() {
   local capacity="" schema="1" in="" out=""
   while [ $# -gt 0 ]; do
@@ -1552,21 +1559,33 @@ cmd_sildat() {
       -h|--help)
         cat <<'EOF'
 Usage: silica sildat [--capacity BYTES] [--schema N] <in-file> <out-file>
+       silica sildat [--capacity BYTES] [--schema N] <in-file> <out-directory>
+       silica sildat [--capacity BYTES] [--schema N] <in-directory> <out-directory>
 
 Pack a text file into a Silica store backing. Each non-empty line becomes one
 record: the line as a Silica string, ETF-encoded, under schema version N
 (default 1). Blank lines are skipped.
+
+When <out> is an existing directory, a file is written to it as
+<out>/<name>.sildat (the input's extension replaced).
+
+When <in> is a directory, every file under it is packed into <out-directory>
+(created if missing), keeping subfolders: <in>/logs/app.log becomes
+<out>/logs/app.sildat. Hidden files and folders, and files already named
+*.sildat, are skipped. Two inputs that would share an output name (app.log and
+app.txt) are an error, and nothing is written.
 
 --capacity is the file size in bytes. It must be a positive multiple of 4096
 and the same number as the capacity in the program's link:
 
     carried_on log: (:store) (:backing, "app.sildat", 1048576, :stop);
 
-Without --capacity, the file is the smallest multiple of 4096 that holds the
-lines, and the size is printed so it can be copied into that link. A line
-longer than 4051 bytes does not fit in one record.
+With a directory, every backing gets that capacity. Without --capacity, each
+file is the smallest multiple of 4096 that holds its lines, and the size is
+printed so it can be copied into that link. A line longer than 4051 bytes does
+not fit in one record.
 
-The output is replaced. This command needs python3.
+Outputs are replaced. This command needs python3.
 EOF
         return 0 ;;
       -*) die "unknown option: $1 (see: silica sildat --help)" ;;
@@ -1578,14 +1597,21 @@ EOF
         shift ;;
     esac
   done
-  [ -n "$in" ] && [ -n "$out" ] || die "silica sildat needs an input file and an output file (see: silica sildat --help)"
-  [ -f "$in" ] || die "no such file: $in"
-  [ "$in" != "$out" ] || die "input and output are the same file"
+  [ -n "$in" ] && [ -n "$out" ] || die "silica sildat needs an input and an output (see: silica sildat --help)"
+  if [ -d "$in" ]; then
+    [ ! -e "$out" ] || [ -d "$out" ] || die "$in is a directory, so the output must be a directory: $out is a file"
+  elif [ -f "$in" ]; then
+    [ "$in" != "$out" ] || die "input and output are the same file"
+    if [ ! -d "$out" ]; then
+      case "$out" in
+        *.sildat) ;;
+        *) warn "store backings are named *.sildat by convention" ;;
+      esac
+    fi
+  else
+    die "no such file or directory: $in"
+  fi
   command -v python3 >/dev/null 2>&1 || die "silica sildat needs python3"
-  case "$out" in
-    *.sildat) ;;
-    *) warn "store backings are named *.sildat by convention" ;;
-  esac
 
   python3 - "$in" "$out" "$capacity" "$schema" <<'PY' || exit $?
 import os
@@ -1602,6 +1628,10 @@ MAX_LINE = BLOCK - HEADER - ENVELOPE - 13
 ETF_FORMAT_ID = 1
 
 in_path, out_path, capacity_s, schema_s = sys.argv[1:5]
+
+
+class Fail(Exception):
+    pass
 
 
 def fail(msg):
@@ -1647,6 +1677,11 @@ def stored_line(line, schema):
     return struct.pack(">HH", 0, 0x8000) + record
 
 
+def sildat_name(name):
+    stem, ext = os.path.splitext(name)
+    return (stem or name) + ".sildat"
+
+
 try:
     schema = int(schema_s)
 except ValueError:
@@ -1655,62 +1690,119 @@ if schema < 0 or schema > 65535:
     fail("--schema needs a version from 0 to 65535")
 
 if capacity_s == "":
-    capacity = None
+    capacity_opt = None
 else:
     try:
-        capacity = int(capacity_s)
+        capacity_opt = int(capacity_s)
     except ValueError:
         fail("--capacity needs a size in bytes (a multiple of 4096)")
-    if capacity <= 0 or capacity % BLOCK != 0:
+    if capacity_opt <= 0 or capacity_opt % BLOCK != 0:
         fail("--capacity must be a positive multiple of 4096")
 
-parent = os.path.dirname(out_path)
-if parent and not os.path.isdir(parent):
-    fail("no such directory: %s" % parent)
-if os.path.realpath(in_path) == os.path.realpath(out_path):
-    fail("input and output are the same file")
 
-tmp = None
-try:
-    fd, tmp = tempfile.mkstemp(prefix=".sildat-", dir=parent or ".")
-    os.close(fd)
-    block, pos, seq = 0, 0, 0
-    with open(in_path, "rb") as src, open(tmp, "r+b") as dst:
-        for lineno, raw in enumerate(src, 1):
-            line = raw.rstrip(b"\r\n")
-            if not line.strip():
-                continue
-            if len(line) > MAX_LINE:
-                fail("line %d is %d bytes; a stored line can be at most %d bytes" % (lineno, len(line), MAX_LINE))
-            rec = envelope(seq, stored_line(line, schema))
-            if pos == 0 or pos + len(rec) > BLOCK:
-                if pos != 0:
-                    block += 1
-                if capacity is not None and (block + 1) * BLOCK > capacity:
-                    fail("%s does not fit in %d bytes" % (in_path, capacity))
-                dst.seek(block * BLOCK)
-                dst.write(block_header(seq))
-                pos = HEADER
-            dst.seek(block * BLOCK + pos)
-            dst.write(rec)
-            pos += len(rec)
-            seq += 1
-        if capacity is None:
-            capacity = BLOCK if seq == 0 else (block + 1) * BLOCK
-        dst.truncate(capacity)
-    os.replace(tmp, out_path)
+def pack(src_path, dst_path):
+    """Writes one backing; returns (lines, blocks, capacity). Raises Fail."""
+    parent = os.path.dirname(dst_path)
+    if parent and not os.path.isdir(parent):
+        raise Fail("no such directory: %s" % parent)
+    if os.path.realpath(src_path) == os.path.realpath(dst_path):
+        raise Fail("input and output are the same file: %s" % src_path)
+    capacity = capacity_opt
     tmp = None
-    mask = os.umask(0)
-    os.umask(mask)
-    os.chmod(out_path, 0o666 & ~mask)
-finally:
-    if tmp and os.path.exists(tmp):
-        os.remove(tmp)
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".sildat-", dir=parent or ".")
+        os.close(fd)
+        block, pos, seq = 0, 0, 0
+        with open(src_path, "rb") as src, open(tmp, "r+b") as dst:
+            for lineno, raw in enumerate(src, 1):
+                line = raw.rstrip(b"\r\n")
+                if not line.strip():
+                    continue
+                if len(line) > MAX_LINE:
+                    raise Fail("%s: line %d is %d bytes; a stored line can be at most %d bytes"
+                               % (src_path, lineno, len(line), MAX_LINE))
+                rec = envelope(seq, stored_line(line, schema))
+                if pos == 0 or pos + len(rec) > BLOCK:
+                    if pos != 0:
+                        block += 1
+                    if capacity is not None and (block + 1) * BLOCK > capacity:
+                        raise Fail("%s does not fit in %d bytes" % (src_path, capacity))
+                    dst.seek(block * BLOCK)
+                    dst.write(block_header(seq))
+                    pos = HEADER
+                dst.seek(block * BLOCK + pos)
+                dst.write(rec)
+                pos += len(rec)
+                seq += 1
+            if capacity is None:
+                capacity = BLOCK if seq == 0 else (block + 1) * BLOCK
+            dst.truncate(capacity)
+        os.replace(tmp, dst_path)
+        tmp = None
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(dst_path, 0o666 & ~mask)
+    except OSError as e:
+        raise Fail("%s: %s" % (src_path, e.strerror or e))
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+    return seq, (0 if seq == 0 else block + 1), capacity
 
-blocks = 0 if seq == 0 else block + 1
-line_unit = "line" if seq == 1 else "lines"
-block_unit = "block" if blocks == 1 else "blocks"
-sys.stdout.write("wrote %d %s in %d %s to %s (capacity %d)\n" % (seq, line_unit, blocks, block_unit, out_path, capacity))
+
+def report(seq, blocks, capacity, dst_path):
+    line_unit = "line" if seq == 1 else "lines"
+    block_unit = "block" if blocks == 1 else "blocks"
+    sys.stdout.write("wrote %d %s in %d %s to %s (capacity %d)\n"
+                     % (seq, line_unit, blocks, block_unit, dst_path, capacity))
+
+
+# Work out every (input, output) pair before writing anything.
+pairs = []
+if os.path.isdir(in_path):
+    out_real = os.path.realpath(out_path)
+    for root, dirs, files in os.walk(in_path):
+        # Skip hidden folders, and the output folder when it sits inside the input.
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".")
+                         and os.path.realpath(os.path.join(root, d)) != out_real)
+        rel = os.path.relpath(root, in_path)
+        for name in sorted(files):
+            if name.startswith(".") or name.endswith(".sildat"):
+                continue
+            src = os.path.join(root, name)
+            if not os.path.isfile(src):
+                continue
+            dst_dir = out_path if rel == "." else os.path.join(out_path, rel)
+            pairs.append((src, os.path.join(dst_dir, sildat_name(name))))
+    if not pairs:
+        fail("no files to pack in %s" % in_path)
+    seen = {}
+    for src, dst in pairs:
+        if dst in seen:
+            fail("%s and %s would both be written to %s" % (seen[dst], src, dst))
+        seen[dst] = src
+    for _, dst in pairs:
+        if os.path.isdir(dst):
+            fail("%s is a directory" % dst)
+else:
+    if os.path.isdir(out_path):
+        pairs.append((in_path, os.path.join(out_path, sildat_name(os.path.basename(in_path)))))
+    else:
+        pairs.append((in_path, out_path))
+
+try:
+    for src, dst in pairs:
+        if len(pairs) > 1 or os.path.isdir(in_path):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+        report(*pack(src, dst), dst_path=dst)
+except Fail as e:
+    fail(str(e))
+except OSError as e:
+    fail("%s: %s" % (e.filename or out_path, e.strerror or e))
+
+if len(pairs) > 1:
+    sys.stdout.write("packed %d files into %s\n" % (len(pairs), out_path))
 PY
 }
 
