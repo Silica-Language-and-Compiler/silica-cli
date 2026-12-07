@@ -175,6 +175,32 @@ if [ $? -eq 1 ] && grep -q "does not fit" "$work/stderr"; then pass "sildat reje
 python3 -c 'open("'"$work"'/long.txt","wb").write(b"a"*4052 + b"\n")'
 "$cli" sildat "$work/long.txt" "$work/long.sildat" >/dev/null 2>"$work/stderr"
 if [ $? -eq 1 ] && grep -q "at most 4051" "$work/stderr"; then pass "sildat rejects a long line"; else fail "sildat rejects a long line" "$(cat "$work/stderr")"; fi
+# A file into an existing directory takes the input's name with .sildat.
+mkdir -p "$work/sd-one"
+expect "sildat file into a directory" 0 "wrote 2 lines in 1 block to $work/sd-one/lines.sildat (capacity 4096)" \
+  -- "$cli" sildat "$work/lines.txt" "$work/sd-one"
+if cmp -s "$work/lines.sildat" "$work/sd-one/lines.sildat"; then pass "sildat file into a directory matches file to file"; else fail "sildat file into a directory matches file to file" "bytes differ"; fi
+# A directory is packed file by file, subfolders kept; hidden and *.sildat inputs skipped.
+mkdir -p "$work/sd-in/sub" "$work/sd-in/.hidden"
+printf 'one\n' > "$work/sd-in/a.log"
+printf 'two\nthree\n' > "$work/sd-in/sub/b.csv"
+printf 'skip\n' > "$work/sd-in/.dot.txt"
+printf 'skip\n' > "$work/sd-in/.hidden/c.txt"
+cp "$work/lines.sildat" "$work/sd-in/old.sildat"
+"$cli" sildat --capacity 8192 "$work/sd-in" "$work/sd-out" >"$work/stdout" 2>"$work/stderr"
+if [ $? -eq 0 ] && [ "$(cd "$work/sd-out" && find . -type f | sort | tr '\n' ' ')" = "./a.sildat ./sub/b.sildat " ] \
+   && [ "$(wc -c < "$work/sd-out/sub/b.sildat" | tr -d ' ')" = 8192 ] && grep -q "packed 2 files" "$work/stdout"; then
+  pass "sildat packs a directory"
+else
+  fail "sildat packs a directory" "$(cat "$work/stdout" "$work/stderr"; find "$work/sd-out" -type f 2>/dev/null)"
+fi
+printf 'x\n' > "$work/sd-in/a.txt"
+"$cli" sildat "$work/sd-in" "$work/sd-clash" >/dev/null 2>"$work/stderr"
+if [ $? -eq 1 ] && grep -q "would both be written" "$work/stderr" && [ ! -e "$work/sd-clash" ]; then pass "sildat rejects clashing names"; else fail "sildat rejects clashing names" "$(cat "$work/stderr")"; fi
+"$cli" sildat "$work/sd-in" "$work/lines.sildat" >/dev/null 2>"$work/stderr"
+if [ $? -eq 1 ] && grep -q "must be a directory" "$work/stderr"; then pass "sildat directory to a file fails"; else fail "sildat directory to a file fails" "$(cat "$work/stderr")"; fi
+mkdir -p "$work/sd-empty"
+expect "sildat empty directory fails" 1 "" -- "$cli" sildat "$work/sd-empty" "$work/sd-empty-out"
 expect "run without a path fails"       1 "" -- "$cli" run
 expect "missing path fails"             1 "" -- "$cli" build "$work/does-not-exist"
 expect "non-.silica file fails"         1 "" -- "$cli" build "$work/notes.txt"
