@@ -668,6 +668,152 @@ cp "$work/examplepkg.zip" "$work/extension-zipped.zip"
 expect "install an extension- zip"     0 ""              -- inws install "$work/extension-zipped.zip"
 [ -f "$work/ws/ext/zipped/sub/a.silica" ] && pass "install a zip drops extension- from the folder" || fail "install a zip drops extension- from the folder"
 
+# --- silica.bom: install lists an extension there, and a build installs what it lists ------
+
+# A fake curl serves releases v1.0.0 and v2.0.0 (the latest) of any repository from local zips,
+# and logs each API request. answer/0's value tells which release a program was built with. The
+# zips carry no silica.bom, but for those of extension-needy, which depends on extension-answer.
+bomt="$work/bom"
+mkdir -p "$bomt/bin" "$bomt/zips" "$bomt/app"
+python3 - "$bomt/zips" <<'EOF'
+import sys, zipfile
+for v, n in (("v1.0.0", 11), ("v2.0.0", 22)):
+    with zipfile.ZipFile("%s/%s.zip" % (sys.argv[1], v), "w") as z:
+        z.writestr("answer.silica", "export answer/0;\n\nfn answer() -> int64 {\n    %d\n}\n" % n)
+        z.writestr("SPEC.md", "spec\n")
+with zipfile.ZipFile(sys.argv[1] + "/needy.zip", "w") as z:
+    z.writestr("needy.silica", "use answer;\n\nexport twice/0;\n\nfn twice() -> int64 {\n    answer@answer() + answer@answer()\n}\n")
+    z.writestr("silica.bom", '[package]\nname = "needy"\nversion = "2.0.0"\n\n[dependencies]\nanswer = "v1.0.0"\n')
+EOF
+cat > "$bomt/bin/curl" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in
+    https://api.github.com/repos/*)
+      printf '%s\n' "\${a#https://api.github.com/repos/}" >> "$bomt/log"
+      tag="\${a##*/}"; [ "\$tag" = latest ] && tag=v2.0.0
+      zip="\$tag"; case "\$a" in */extension-needy/*) zip=needy ;; esac
+      [ -f "$bomt/zips/\$zip.zip" ] && case "\$tag" in v*) ;; *) false ;; esac || exit 22
+      printf '{\n  "tag_name": "%s",\n  "browser_download_url": "file://$bomt/zips/%s.zip"\n}\n' "\$tag" "\$zip"
+      exit 0 ;;
+  esac
+done
+exec "$real_curl" "\$@"
+EOF
+chmod +x "$bomt/bin/curl"
+bomcli() { (cd "$bomt/app" && PATH="$bomt/bin:$PATH" "$cli" "$@"); }
+bom="$bomt/app/silica.bom"
+quiet() { : > "$bomt/log"; }
+asked() { [ -s "$bomt/log" ]; }
+check() { local name="$1"; shift; if "$@"; then pass "$name"; else fail "$name" "$(cat "$bom" "$work/stderr" "$bomt/log" 2>/dev/null)"; fi; }
+not() { ! "$@"; }
+cat > "$bomt/app/main.silica" <<'EOF'
+use answer;
+
+fn main() -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(answer@answer());
+        _: atom <- println("")
+    produces
+        pure :ok
+    end
+}
+EOF
+
+quiet
+expect "install creates silica.bom"     0 ""              -- bomcli install answer -v 1.0.0
+check "install lists the release installed" grep -qx 'answer = "v1.0.0"' "$bom"
+expect "install again"                  0 ""              -- bomcli install extension-answer
+check "install updates the line"        grep -qx 'answer = "v2.0.0"' "$bom"
+check "install lists an extension once" test "$(grep -c '^answer' "$bom")" = 1
+quiet
+expect "build uses the installed release" 2 "22"          -- bomcli run .
+check "build asks for nothing when all is installed" not asked
+rm -rf "$bomt/app/ext"
+expect "build installs what silica.bom lists" 2 "22"      -- bomcli run .
+check "build installs into ext/"        test -f "$bomt/app/ext/answer/answer.silica"
+sed 's/^answer = .*/answer = "1.0.0"   # pinned/' "$bom" > "$bom.new" && mv "$bom.new" "$bom"
+expect "build installs the version listed" 2 "11"         -- bomcli run .
+quiet
+expect "a version matches with or without its v" 2 "11"   -- bomcli run .
+check "a matching version is not installed again" not asked
+rm "$bomt/app/ext/answer/SPEC.md"
+expect "build repairs an incomplete extension" 2 "11"     -- bomcli run .
+check "build restores the missing file" test -f "$bomt/app/ext/answer/SPEC.md"
+expect "build from another folder"      0 ""              -- sh -c 'rm -rf "$1/app/ext" && cd / && PATH="$1/bin:$PATH" "$2" build "$1/app"' _ "$bomt" "$cli"
+check "build installs beside silica.bom" test -f "$bomt/app/ext/answer/answer.silica"
+rm "$bomt/app/ext/answer/.silica-install"
+printf '[package]\nversion = "1.0.0"\n' > "$bomt/app/ext/answer/silica.bom"
+quiet
+expect "an earlier CLI's install counts" 2 "11"           -- bomcli run .
+check "an earlier CLI's install is kept" not asked
+rm -rf "$bomt/app/ext"
+mkdir -p "$bomt/app/tests"
+printf 'use answer;\n\nfn main() -> atom {\n    case answer@answer() == 11 of {\n        true -> :ok;\n        false -> :fail\n    }\n}\n' > "$bomt/app/tests/answer_test.silica"
+expect "test installs what silica.bom lists" 0 ""         -- bomcli test tests
+rm -rf "$bomt/app/tests"
+
+expect "install keeps the rest of silica.bom" 0 ""        -- bomcli install answer
+check "install keeps a line's comment"  grep -qx 'answer = "v2.0.0"   # pinned' "$bom"
+expect "install owner/name into silica.bom" 0 ""          -- bomcli install someone/shapes -v v1.0.0
+check "install lists another owner's repository" grep -qx 'shapes = "someone/shapes@v1.0.0"' "$bom"
+cp "$bomt/zips/v1.0.0.zip" "$bomt/app/local.zip"
+expect "install a zip into silica.bom"  0 ""              -- bomcli install local.zip
+check "install lists a zip's path"      grep -qx 'local = "local.zip"' "$bom"
+rm -rf "$bomt/app/ext"
+printf 'fn main() -> atom {\n    :ok\n}\n' > "$bomt/app/main.silica"
+expect "build installs every kind of source" 2 ""         -- bomcli run .
+check "build installs a repository"     test -f "$bomt/app/ext/shapes/answer.silica"
+check "build installs a zip by path"    test -f "$bomt/app/ext/local/answer.silica"
+
+# An existing silica.bom (an extension's) keeps its other sections.
+printf '[package]\nname = "x"\n\n[dependencies]\n# None yet.\n\n[release]\ninclude = ["README.md"]' > "$bom"
+expect "install into an extension's silica.bom" 0 ""      -- bomcli install answer
+check "install adds to [dependencies] only" test "$(cat "$bom")" = '[package]
+name = "x"
+
+[dependencies]
+# None yet.
+answer = "v2.0.0"
+
+[release]
+include = ["README.md"]'
+printf '[package]\nname = "x"\n' > "$bom"
+expect "install into a silica.bom without dependencies" 0 "" -- bomcli install answer
+check "install adds [dependencies]"     test "$(tail -n 2 "$bom")" = '[dependencies]
+answer = "v2.0.0"'
+
+# What an extension needs is installed too, unless the project lists it.
+rm -rf "$bomt/app/ext" "$bom"
+cat > "$bomt/app/main.silica" <<'EOF'
+use needy;
+
+fn main() -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(needy@twice());
+        _: atom <- println("")
+    produces
+        pure :ok
+    end
+}
+EOF
+printf '[dependencies]\nneedy = "v2.0.0"\n' > "$bom"
+expect "build installs an extension's dependencies" 2 "22" -- bomcli run .
+printf '[dependencies]\nneedy = "v2.0.0"\nanswer = "v2.0.0"\n' > "$bom"
+expect "the project's version wins"     2 "44"            -- bomcli run .
+
+printf '[dependencies]\nanswer = "v9.9.9"\n' > "$bom"
+expect "build fails on a release that does not exist" 1 "" -- bomcli build .
+check "and says which"                  grep -q 'no release v9.9.9 of Silica-Language-and-Compiler/extension-answer' "$work/stderr"
+check "and keeps what was installed"    test -f "$bomt/app/ext/answer/answer.silica"
+printf '[dependencies]\nanswer = v1.0.0\n' > "$bom"
+expect "build rejects a malformed silica.bom" 1 ""        -- bomcli build .
+check "and names the line"              grep -q 'silica.bom line 2' "$work/stderr"
+printf '[dependencies]\n"../up" = "v1.0.0"\n' > "$bom"
+expect "build rejects a path as a name" 1 ""              -- bomcli build .
+printf '[dependencies]\nshapes = "someone/other"\n' > "$bom"
+expect "build rejects a repository without a version" 1 "" -- bomcli build .
+
 # --- silica init --extension: a new extension from a template zip ---------------------
 
 mkdir -p "$work/tpl/src" "$work/tpl/tools" "$work/tpl/.github/workflows"
