@@ -634,22 +634,22 @@ list_units() {
 # module's name is taken, so a name defined twice still reaches topo_sort's duplicate check.
 # A `use` that no unit satisfies is left for the standard library (or the compiler's error).
 reachable_units() { # reachable_units <root> <entry> <all-units-file>
-  local root="$1" entry="$2" all="$3" frontier mod path next
+  local root="$1" entry="$2" all="$3" mod path reach_queue reach_new
   local seen=$'\n'"$entry"$'\n'
   printf '%s\n' "$entry"
-  frontier=("$entry")
-  while [ ${#frontier[@]} -gt 0 ]; do
-    next=()
-    for mod in $(cd "$root" && used_modules "${frontier[@]}"); do
+  reach_queue=("$entry")
+  while [ ${#reach_queue[@]} -gt 0 ]; do
+    reach_new=()
+    for mod in $(cd "$root" && used_modules "${reach_queue[@]}"); do
       while IFS= read -r path; do
         [ -n "$path" ] || continue
         case "$seen" in *$'\n'"$path"$'\n'*) continue ;; esac
         seen="$seen$path"$'\n'
         printf '%s\n' "$path"
-        next+=("$path")
+        reach_new+=("$path")
       done < <(grep -E "(^|/)$mod\.silica\$" "$all" || true)
     done
-    frontier=("${next[@]+"${next[@]}"}")
+    reach_queue=("${reach_new[@]+"${reach_new[@]}"}")
   done
 }
 
