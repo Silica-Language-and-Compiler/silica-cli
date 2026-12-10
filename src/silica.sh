@@ -6,7 +6,7 @@
 #   silica sildat <in> <out>        pack a text file (or a folder of them) into Silica store backings
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
-#   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
+#   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/, and list it in ./silica.bom
 #   silica init [dir]               start a new project, with AI agent skills
 #   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
@@ -63,6 +63,8 @@ Commands:
   build <path>    Compile <path> (a .silica file or a project folder) to an executable.
                   A folder compiles main.silica and the modules it uses (ext/ included);
                   *_test.silica files and modules nothing uses are left out.
+                  First installs any extension that the project's silica.bom lists
+                  and ext/ lacks, or holds in another version.
   run <path>      Build <path>, then execute it (extra args after -- go to the program)
   update          Update silica itself to the latest silica-cli release (when it was
                   installed by install.sh), then bring every compiler in ~/.silica/bin
@@ -94,7 +96,10 @@ Commands:
                   Silica-Language-and-Compiler (`install example` and
                   `install extension-example` both mean extension-example, installed
                   into ./ext/example/); owner/name is that repository as written. A
-                  .zip URL (http, https, file) or a path to a zip works too.
+                  .zip URL (http, https, file) or a path to a zip works too. The
+                  extension and its version are recorded in ./silica.bom (created when
+                  missing); commit that file, and a build of a fresh clone installs
+                  the same extensions.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
   init [<folder>]
@@ -664,6 +669,25 @@ find_ext_dir() { # find_ext_dir <dir>
   done
 }
 
+# The folder whose silica.bom lists the extensions a build of <target> uses, or nothing. It is the
+# folder whose ext/ the build reads: the project folder itself, or for a single file the nearest
+# one up (see find_ext_dir). An installed extension's own silica.bom (ext/<name>/) does not count.
+find_bom_dir() { # find_bom_dir <absolute target>
+  local dir="$1"
+  if [ -d "$dir" ]; then
+    if [ -f "$dir/silica.bom" ]; then printf '%s\n' "$dir"; fi
+    return 0
+  fi
+  dir="$(dirname "$dir")"
+  while :; do
+    if [ -f "$dir/silica.bom" ] && [ "$(basename "$(dirname "$dir")")" != ext ]; then
+      printf '%s\n' "$dir"; return 0
+    fi
+    if [ -d "$dir/ext" ] || [ -e "$dir/.git" ] || [ "$dir" = / ]; then return 0; fi
+    dir="$(dirname "$dir")"
+  done
+}
+
 # Links the installed extension modules (ext/<pkg>/.../<module>.silica) that the units of a
 # single-file build use, directly or through each other, into <build_dir>/.ext/, and lists them
 # in <units-file>. A `use` the build already satisfies is left alone; one that no extension
@@ -1045,6 +1069,13 @@ $(printf '  %s\n' $candidates)" ;;
     root="$(dirname "$target")"
     entry="$(basename "$target")"
     name="${entry%.silica}"
+  fi
+
+  # The extensions the project's silica.bom lists, before anything looks in ext/.
+  local bom_dir
+  bom_dir="$(find_bom_dir "$target")"
+  if [ -n "$bom_dir" ]; then
+    (cd "$bom_dir" && install_dependencies) || exit 1
   fi
 
   # This machine's own target keeps the plain layout; any other target gets its own folder, so
@@ -2427,7 +2458,10 @@ cmd_compiler() {
 
 # ---------------------------------------------------------------------------
 # silica install: a package's release zip, unpacked into ./ext/<name>/, <name> without the
-# extension- prefix (extension-path installs into ./ext/path/)
+# extension- prefix (extension-path installs into ./ext/path/), and listed in ./silica.bom
+
+SILICA_OFFICIAL_OWNER="Silica-Language-and-Compiler"
+INSTALL_RECORD=".silica-install"
 
 # A folder name for a package, owner or repository: letters, digits, dot, dash and underscore.
 valid_name() {
@@ -2452,9 +2486,11 @@ fetch_zip() { # fetch_zip <source> <file>
 
 # Downloads (or copies) a zip and unpacks its contents into ./ext/<name>/, replacing what was
 # there; <name> loses an extension- prefix. <source> is an http(s) or file URL, or a path to a
-# zip file.
-install_zip() { # install_zip <source> <name>
-  local src="$1" name="${2#"$SILICA_EXTENSION_PREFIX"}" tmp dest
+# zip file. <recorded> is how silica.bom names the source; ext/<name>/.silica-install keeps it,
+# followed by the files installed, so that a build can tell whether what silica.bom asks for is
+# there. Sets INSTALLED_NAME to <name> without the prefix.
+install_zip() { # install_zip <source> <name> <recorded>
+  local src="$1" name="${2#"$SILICA_EXTENSION_PREFIX"}" recorded="$3" tmp dest
   valid_name "$name" || die "cannot install into ext/$name: not a plain folder name"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-install.XXXXXX")" || die "cannot create a temporary folder"
   fetch_zip "$src" "$tmp/package.zip" || { rm -rf "$tmp"; exit 1; }
@@ -2466,6 +2502,11 @@ install_zip() { # install_zip <source> <name>
   rm -rf "$dest"
   mv "$tmp/unpacked" "$dest" || { rm -rf "$tmp"; die "cannot write $dest"; }
   rm -rf "$tmp"
+  rm -rf "${dest:?}/$INSTALL_RECORD"  # the zip may hold anything, a link by that name included
+  { printf '%s\n' "$recorded"
+    (cd "$dest" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
+  } > "$tmp.record" && mv "$tmp.record" "$dest/$INSTALL_RECORD" || die "cannot write $dest/$INSTALL_RECORD"
+  INSTALLED_NAME="$name"
   step Installed "$dest"
 }
 
@@ -2521,10 +2562,168 @@ extension_name() { # extension_name <name>
 }
 
 # Installs a GitHub release's zip for owner/repo. The zip named <repo>.zip wins over any other.
-install_release() { # install_release <owner> <repo> <version-or-empty>
-  find_release_zip "$1" "$2" "$3" "$2.zip" 0
-  info "$1/$2 ${FOUND_TAG:-}"
-  install_zip "$FOUND_ZIP_URL" "$2"
+# <name> (default: the repository) is the folder under ext/. <recorded> (default: worked out from
+# the release) is the source as silica.bom has it; INSTALLED_SOURCE is set to it.
+install_release() { # install_release <owner> <repo> <version-or-empty> [<name> <recorded>]
+  local owner="$1" repo="$2"
+  find_release_zip "$owner" "$repo" "$3" "$repo.zip" 0
+  info "$owner/$repo ${FOUND_TAG:-}"
+  if [ -n "${5:-}" ]; then
+    INSTALLED_SOURCE="$5"
+  else
+    # An official extension is just its version; anything else also names its repository.
+    INSTALLED_SOURCE="$owner/$repo@$FOUND_TAG"
+    case "$owner/$repo/$FOUND_TAG" in
+      */*/*[/@]*|*/*/*://*|*/*/*.zip) ;;
+      "$SILICA_OFFICIAL_OWNER/$SILICA_EXTENSION_PREFIX"*) INSTALLED_SOURCE="$FOUND_TAG" ;;
+    esac
+  fi
+  install_zip "$FOUND_ZIP_URL" "${4:-$repo}" "$INSTALLED_SOURCE"
+}
+
+# --- silica.bom [dependencies]: the extensions a project uses, one `name = "source"` line each
+#
+#   path = "v0.3.0"                  release v0.3.0 of Silica-Language-and-Compiler/extension-path
+#   shapes = "someone/shapes@v1.0"   release v1.0 of that GitHub repository
+#   tool = "https://x.test/tool.zip" a zip, by URL or by path (from silica.bom's folder)
+#
+# The name is the folder under ext/. The rest of silica.bom describes an extension for its
+# release (see extension-example); a project that is no extension needs only this section.
+
+# Prints the dependencies in <bom> as name<TAB>source lines. Returns 1, with a message, when a
+# line is not one.
+bom_dependencies() { # bom_dependencies <bom>
+  awk -v bom="$1" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[[:space:]]*\[/ { s = $0; gsub(/^[[:space:]]*\[|\][[:space:]]*(#.*)?$/, "", s); section = s; next }
+    section == "dependencies" {
+      if ($0 !~ /^[[:space:]]*("[A-Za-z0-9._-]+"|[A-Za-z0-9._-]+)[[:space:]]*=[[:space:]]*"[^"]+"[[:space:]]*(#.*)?$/) {
+        printf "error: %s line %d is not a dependency (wanted name = \"version\"): %s\n", bom, NR, $0 > "/dev/stderr"
+        exit 1
+      }
+      k = $0; sub(/[[:space:]]*=.*$/, "", k); gsub(/^[[:space:]]+|"/, "", k)
+      v = $0; sub(/^[^=]*=[[:space:]]*"/, "", v); sub(/".*$/, "", v)
+      printf "%s\t%s\n", k, v
+    }' "$1"
+}
+
+# Records a dependency in ./silica.bom: replaces its line, or adds one to [dependencies], and
+# leaves the rest of the file (comments too) as it is. Creates the file when there is none.
+bom_add_dependency() { # bom_add_dependency <name> <source>
+  local bom=silica.bom key="$1" verb=Updated
+  case "$2" in
+    *[\"\\]*|*$'\n'*|*$'\t'*) warn "cannot list ext/$1 in $bom: its source holds a quote, backslash, tab or newline"; return 0 ;;
+  esac
+  # TOML would read a dot in a bare key as a nested table.
+  case "$key" in *.*) key="\"$key\"" ;; esac
+  if [ ! -e "$bom" ]; then
+    verb=Created
+    cat > "$bom" <<'EOF' || die "cannot write ./$bom"
+# silica.bom: the extensions this project uses. Commit this file.
+#
+# `silica install <name>` adds a line here, and `silica build`, `silica run` and `silica test`
+# install into ./ext/ whatever is listed and missing. A line is one of:
+#
+#   name = "v1.2.3"               that release of Silica-Language-and-Compiler/extension-<name>
+#   name = "owner/repo@v1.2.3"    that release of another GitHub repository
+#   name = "https://.../x.zip"    a zip file, by URL or by path
+
+[dependencies]
+EOF
+  fi
+  BOM_NAME="$1" BOM_LINE="$key = \"$2\"" awk '
+    { line[NR] = $0 }
+    /^[[:space:]]*\[/ {
+      s = $0; sub(/\r$/, "", s); gsub(/^[[:space:]]*\[|\][[:space:]]*(#.*)?$/, "", s)
+      inside = (s == "dependencies")
+      if (inside && !last) last = NR
+    }
+    inside && !/^[[:space:]]*\r?$/ { last = NR }
+    inside && !/^[[:space:]]*#/ && /=/ {
+      k = $0; sub(/[[:space:]]*=.*$/, "", k); gsub(/^[[:space:]]+|"/, "", k); sub(/^extension-/, "", k)
+      if (k == ENVIRON["BOM_NAME"]) at = NR
+    }
+    END {
+      for (i = 1; i <= NR; i++) {
+        if (i == at) {
+          rest = line[i]; comment = ""
+          sub(/^[^=]*=[[:space:]]*"[^"]*"/, "", rest)
+          if (rest ~ /^[[:space:]]*#/) comment = rest
+          print ENVIRON["BOM_LINE"] comment
+        } else print line[i]
+        if (!at && i == last) print ENVIRON["BOM_LINE"]
+      }
+      if (!at && !last) { if (NR) print ""; print "[dependencies]"; print ENVIRON["BOM_LINE"] }
+    }' "$bom" > "$bom.silica-install" \
+    && cat "$bom.silica-install" > "$bom" && rm -f "$bom.silica-install" \
+    || die "cannot write ./$bom"
+  step "$verb" "$bom ($key = \"$2\")"
+}
+
+# A dependency's source without the v that a version may or may not start with.
+bare_source() { # bare_source <source>
+  case "$1" in
+    *://*|*.zip) printf '%s\n' "$1" ;;
+    *@v[0-9]*)   printf '%s@%s\n' "${1%%@*}" "${1#*@v}" ;;
+    v[0-9]*)     printf '%s\n' "${1#v}" ;;
+    *)           printf '%s\n' "$1" ;;
+  esac
+}
+
+# Whether ./ext/<name>/ holds what <source> names, with none of its files missing.
+dependency_installed() { # dependency_installed <name> <source>
+  local dest="ext/$1" want line
+  [ -d "$dest" ] || return 1
+  [ ! -L "$dest" ] || return 0  # a link to an extension's checkout, put there by its developer
+  want="$(bare_source "$2")"
+  if [ -f "$dest/$INSTALL_RECORD" ]; then
+    {
+      IFS= read -r line && [ "$(bare_source "$line")" = "$want" ] || return 1
+      while IFS= read -r line; do
+        [ -e "$dest/$line" ] || return 1
+      done
+    } < "$dest/$INSTALL_RECORD"
+    return 0
+  fi
+  # Installed before there were records: the release version is in the extension's silica.bom.
+  case "$want" in *://*|*.zip) return 1 ;; esac
+  [ -f "$dest/silica.bom" ] && [ "$(bom_string "$dest/silica.bom" package version)" = "${want#*@}" ]
+}
+
+# Installs what ./silica.bom lists and ./ext/ lacks, or holds from another source, and then what
+# those extensions list in their own silica.bom. The first one to list a name decides its
+# version, so the project's silica.bom overrides an extension's. Nothing is downloaded when all
+# is in place.
+install_dependencies() {
+  local bom deps name src repo seen=$'\n' next=0
+  local boms=(silica.bom)
+  while [ "$next" -lt "${#boms[@]}" ]; do
+    bom="${boms[$next]}"; next=$((next + 1))
+    deps="$(bom_dependencies "$bom")" || exit 1
+    while IFS=$'\t' read -r -u 4 name src; do
+      [ -n "$name" ] || continue
+      name="${name#"$SILICA_EXTENSION_PREFIX"}"
+      valid_name "$name" || die "$bom: \"$name\" cannot name an extension"
+      case "$seen" in *$'\n'"$name"$'\n'*) continue ;; esac
+      seen="$seen$name"$'\n'
+      if ! dependency_installed "$name" "$src"; then
+        info "$bom lists $name = \"$src\", which is not in ext/$name; installing it"
+        case "$src" in
+          *://*|*.zip)
+            # A path is relative to the silica.bom that gives it.
+            case "$src" in *://*|/*) repo="$src" ;; *) repo="$(dirname "$bom")/$src" ;; esac
+            install_zip "$repo" "$name" "$src" ;;
+          */*@?*)
+            repo="${src%%@*}"
+            install_release "${repo%%/*}" "${repo#*/}" "${src#*@}" "$name" "$src" ;;
+          */*|*@*) die "$bom: $name = \"$src\" needs a version, as in \"owner/repo@v1.2.3\"" ;;
+          *) install_release "$SILICA_OFFICIAL_OWNER" "$SILICA_EXTENSION_PREFIX$name" "$src" "$name" "$src" ;;
+        esac
+      fi
+      if [ -f "ext/$name/silica.bom" ]; then boms+=("ext/$name/silica.bom"); fi
+    done 4<<< "$deps"
+  done
 }
 
 cmd_install() {
@@ -2546,11 +2745,16 @@ cmd_install() {
       [ -z "$version" ] || die "-v applies to a release of a package, not to a zip file"
       base="${pkg%%\?*}"; base="${base##*/}"; base="${base%.zip}"
       valid_name "$base" || die "cannot name the package from $pkg (its file name must be plain letters, digits, - _ .)"
-      install_zip "$pkg" "$base"
+      install_zip "$pkg" "$base" "$pkg"
+      INSTALLED_SOURCE="$pkg"
+      case "$pkg" in
+        /*|../*|file://*) warn "silica.bom will name a zip on this machine ($pkg), which a clone of this project elsewhere may not find" ;;
+      esac
       ;;
     */*) install_release "${pkg%%/*}" "${pkg#*/}" "$version" ;;
-    *)   install_release "Silica-Language-and-Compiler" "$(extension_name "$pkg")" "$version" ;;
+    *)   install_release "$SILICA_OFFICIAL_OWNER" "$(extension_name "$pkg")" "$version" ;;
   esac
+  bom_add_dependency "$INSTALLED_NAME" "$INSTALLED_SOURCE"
 }
 
 # ---------------------------------------------------------------------------
@@ -3089,6 +3293,9 @@ A [Silica](https://github.com/Silica-Language-and-Compiler/silica) project.
     silica test .     # build and run every *_test.silica program
     silica build .    # build only (output in .silica-build/)
 
+`silica install <name>` adds an extension and lists it in `silica.bom`. Commit that file: a build
+installs what it lists, so a fresh clone needs no other setup.
+
 The language specification is installed with the compiler: `silica spec` explains how to
 read it, `silica spec --minimal` lists its sections, and `silica spec --section <n>` prints one.
 EOF
@@ -3096,6 +3303,8 @@ EOF
     .gitignore) cat <<'EOF'
 # Build output of `silica build`, `silica run` and `silica test`
 .silica-build/
+# Installed extensions: builds install the ones silica.bom lists
+ext/
 .DS_Store
 EOF
     ;;
@@ -3128,7 +3337,9 @@ Skills in this project (Claude Code `/silica:<name>`, Codex `$silica-<name>`, Gr
 - test: write *_test.silica tests
 
 Layout: main.silica is the program; every other .silica file is a module (`calc.silica` is
-`calc`, used with `use calc;` and `calc@add(...)`); *_test.silica files are tests.
+`calc`, used with `use calc;` and `calc@add(...)`); *_test.silica files are tests. Extensions are
+listed in silica.bom (`silica install <name>` adds one) and installed into ext/, which is not
+committed and not to be edited.
 EOF
     ;;
     CLAUDE.md) cat <<'EOF'

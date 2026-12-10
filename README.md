@@ -88,7 +88,8 @@ silica run my_app -- arg1 arg2   # arguments after -- go to the program
 silica build my_app -o bin/app   # choose where the executable goes
 silica build my_app --target linux-aarch64   # generate code for another platform or a board
 silica test my_app               # build and run every *_test.silica under a folder (a test passes on :ok)
-silica install example           # download the latest release zip of extension-example into ./ext/example/
+silica install example           # download the latest release zip of extension-example into ./ext/example/,
+                                 # and list it in ./silica.bom, from which a build reinstalls it
 silica install example -v v0.1.0 # that release instead of the latest
 silica install owner/name        # an extension in another GitHub account, by its repository name
 silica install https://example.com/lib.zip   # or any zip, by URL or path
@@ -170,7 +171,7 @@ A file written into a directory is named after the input with its extension repl
 | ---- | ---------- |
 | `main.silica` | The program: `silica run .` |
 | `calc.silica`, `calc_test.silica` | A sample module and its test: `silica test .` |
-| `README.md`, `.gitignore` | Build commands; ignores `.silica-build/` |
+| `README.md`, `.gitignore` | Build commands; ignores `.silica-build/` and `ext/` |
 | `AGENTS.md`, `CLAUDE.md` | How AI agents should work on Silica code: read the specification with `silica spec` first (`CLAUDE.md` imports `AGENTS.md`) |
 | `.claude/commands/silica/` | Claude Code skills `/silica:implement`, `/silica:debug`, `/silica:test` |
 | `.agents/skills/silica-*/` | The same skills for Codex: `$silica-implement`, `$silica-debug`, `$silica-test` |
@@ -211,6 +212,26 @@ The new project holds:
 | `.github/workflows/release.yml` | Tests on every platform, then releases each merge into `main` as `<name>.zip`, which `silica install <owner>/<name>` downloads |
 
 `SILICA_TEMPLATE_REPO=owner/name` takes the template from another repository.
+
+### `silica.bom`
+
+`silica.bom` is a project's bill of materials. `silica install` lists each extension there, with the release it installed, and creates the file when there is none:
+
+```toml
+[dependencies]
+path = "v0.3.0"                       # that release of Silica-Language-and-Compiler/extension-path
+shapes = "someone/shapes@v1.2.0"      # that release of another GitHub repository
+tool = "https://example.com/tool.zip" # a zip, by URL, or by a path from silica.bom's folder
+```
+
+Commit `silica.bom`, and leave `ext/` out of git. `silica build`, `silica run` and `silica test` read the file first, so a fresh clone builds with no other setup. They install each listed extension that:
+
+- is missing from `ext/`, or has lost some of its files;
+- is there in another version, or from another source, than the file says.
+
+When everything is in place, nothing is downloaded. An extension's own dependencies (in its `silica.bom`) are installed too; where both name the same extension, the project's version wins. Extensions in `ext/` that the file doesn't list are left alone, and so is one that is a symbolic link (to a checkout you are working on, say).
+
+A folder build reads the `silica.bom` directly in that folder. A single file, or a test, uses the nearest one in its folder or above, up to the repository root. An extension's `silica.bom` has more sections, which describe its release; see below.
 
 ### Library modules
 
