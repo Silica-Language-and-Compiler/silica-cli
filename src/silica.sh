@@ -6,7 +6,7 @@
 #   silica sildat <in> <out>        pack a text file (or a folder of them) into Silica store backings
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
-#   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
+#   silica install <pkg> [-v ver]   download a release zip into ./ext/extension-<pkg>/
 #   silica init [dir]               start a new project, with AI agent skills
 #   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
@@ -86,9 +86,12 @@ Commands:
   compiler --build
                   Also build the compiler from that source, seeded with the compiler
                   silica uses. Prints the new binary (binaries/silica-compiler).
-  install <pkg>   Download the latest release zip of <pkg> into ./ext/<name>/. <pkg> is a
-                  GitHub repository: a name (owner Silica-Language-and-Compiler) or
-                  owner/name. A .zip URL (http, https, file) or a path to a zip works too.
+  install <pkg>   Download the latest release zip of an extension into ./ext/<repo>/.
+                  A plain name is the repository extension-<pkg> of
+                  Silica-Language-and-Compiler (`install example` and
+                  `install extension-example` both mean extension-example); owner/name
+                  is that repository as written. A .zip URL (http, https, file) or a
+                  path to a zip works too.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
   init [<folder>]
@@ -143,8 +146,8 @@ Examples:
   silica sildat logs/ backings/
   silica test my_app/
   silica compiler --build
-  silica install project-bees
-  silica install project-bees -v v0.1.0
+  silica install example
+  silica install example -v v0.1.0
   silica init
   silica init --extension my-extension
 EOF
@@ -2403,6 +2406,16 @@ find_release_zip() { # find_release_zip <owner> <repo> <version-or-empty> <prefe
   return 0
 }
 
+# Every extension's repository is named extension-<name>. A plain package name is that name, with
+# the prefix optional: `example` and `extension-example` both mean extension-example.
+SILICA_EXTENSION_PREFIX="extension-"
+extension_name() { # extension_name <name>
+  case "$1" in
+    "$SILICA_EXTENSION_PREFIX"*) printf '%s\n' "$1" ;;
+    *) printf '%s\n' "$SILICA_EXTENSION_PREFIX$1" ;;
+  esac
+}
+
 # Installs a GitHub release's zip for owner/repo. The zip named <repo>.zip wins over any other.
 install_release() { # install_release <owner> <repo> <version-or-empty>
   find_release_zip "$1" "$2" "$3" "$2.zip" 0
@@ -2432,7 +2445,7 @@ cmd_install() {
       install_zip "$pkg" "$base"
       ;;
     */*) install_release "${pkg%%/*}" "${pkg#*/}" "$version" ;;
-    *)   install_release "Silica-Language-and-Compiler" "$pkg" "$version" ;;
+    *)   install_release "Silica-Language-and-Compiler" "$(extension_name "$pkg")" "$version" ;;
   esac
 }
 
@@ -2493,7 +2506,9 @@ Creates a new Silica extension (a library that projects add with `silica install
 from the latest release of the extension template (Silica-Language-and-Compiler/extension-example).
 <folder> defaults to the current folder, and must be new or empty (a .git folder is allowed). Its
 name becomes the extension's name: [package].name in silica.bom, the release zip <name>.zip, and
-the name in README.md and SPEC.md.
+the name in README.md and SPEC.md. Every extension's name starts with extension-, which is added
+when missing: `silica init --extension sensor-filters` names it extension-sensor-filters, the
+GitHub repository it is released from, and `silica install sensor-filters` installs it.
 
 The project gets a sample module (src/example_math.silica) and its test, SPEC.md (the
 specification users and AI agents read), silica.bom (the bill of materials), an example program,
@@ -2513,7 +2528,7 @@ Examples:
   silica init
   silica init my-app --no-git
   silica init --extension my-extension
-  silica init --extension . --name sensor-filters
+  silica init --extension . --name sensor-filters   # extension-sensor-filters
   silica init --extension my-extension -v v0.1.0
 EOF
 }
@@ -2556,6 +2571,7 @@ cmd_init() {
     if [ -d "$dest" ]; then name="$(basename "$(abs_path "$dest")")"; else name="$(basename "$dest")"; fi
   fi
   valid_name "$name" || die "\"$name\" cannot name an extension: use letters, digits, - _ . (or pass --name)"
+  name="$(extension_name "$name")"
   command -v curl >/dev/null 2>&1 || die "curl is required to download the template"
 
   if [ -z "$from" ]; then
@@ -2619,8 +2635,9 @@ Next:
 
 Then replace src/example_math.silica with your modules, list them in silica.bom
 [modules].exports, describe them in SPEC.md, and check [package].repository in silica.bom.
-Each merge into main of the GitHub repository is released as $name.zip, which
-\`silica install <owner>/$name\` downloads.
+Push it to a GitHub repository named $name. Each merge into main is released as
+$name.zip, which \`silica install <owner>/$name\` downloads (or \`silica install
+${name#"$SILICA_EXTENSION_PREFIX"}\` when the owner is Silica-Language-and-Compiler).
 EOF
 }
 

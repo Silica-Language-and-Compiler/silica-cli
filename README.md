@@ -88,11 +88,12 @@ silica run my_app -- arg1 arg2   # arguments after -- go to the program
 silica build my_app -o bin/app   # choose where the executable goes
 silica build my_app --target linux-aarch64   # generate code for another platform or a board
 silica test my_app               # build and run every *_test.silica under a folder (a test passes on :ok)
-silica install project-bees      # download the latest release zip of a package into ./ext/project-bees/
-silica install project-bees -v v0.1.0   # that release instead of the latest
+silica install example           # download the latest release zip of extension-example into ./ext/extension-example/
+silica install example -v v0.1.0 # that release instead of the latest
+silica install owner/name        # an extension in another GitHub account, by its repository name
 silica install https://example.com/lib.zip   # or any zip, by URL or path
 silica init                      # start a new project here, with AI agent skills
-silica init --extension my-extension   # start a new extension (a library for silica install) from the template
+silica init --extension sensor-filters # start extension-sensor-filters (a library for silica install) from the template
 silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
 silica compiler --build          # also build that compiler from source (seeded with the installed one)
 silica sildat app.log app.sildat --capacity 1048576   # pack a text file into a store backing
@@ -188,11 +189,13 @@ The skills hold the same instructions for every agent:
 An extension is a library written in Silica that other projects add with `silica install`. `silica init --extension` starts one from the latest release of the template, [extension-example](https://github.com/Silica-Language-and-Compiler/extension-example):
 
 ```bash
-silica init --extension my-extension            # a new folder, ./my-extension/
-silica init --extension . --name sensor-filters # here (an empty folder, or one with only .git)
-silica init --extension my-extension -v v0.1.0  # that release of the template
-silica init --extension my-extension --from ./extension-template.zip   # a template zip, by path or URL
+silica init --extension sensor-filters            # a new folder, ./sensor-filters/, named extension-sensor-filters
+silica init --extension . --name sensor-filters   # here (an empty folder, or one with only .git)
+silica init --extension sensor-filters -v v0.1.0  # that release of the template
+silica init --extension sensor-filters --from ./extension-template.zip   # a template zip, by path or URL
 ```
+
+Every extension's name starts with `extension-`: it is the name of the GitHub repository the extension is released from. `silica init --extension` adds the prefix when the folder name or `--name` lacks it, and `silica install` adds it to a plain package name, so `silica install sensor-filters` and `silica install extension-sensor-filters` both download the latest release of `Silica-Language-and-Compiler/extension-sensor-filters` into `./ext/extension-sensor-filters/`. An `owner/name` is used as written: `silica install someone/extension-sensor-filters`.
 
 It downloads the template release's `extension-template.zip` (checked against its `.sha256`), unpacks it, and renames the template to the new extension in every text file except the license and the GitHub workflows: `[package].name` in `silica.bom`, the README and `SPEC.md`. The version in `silica.bom` starts at 0.1.0. It then runs `git init`, unless the folder is already in a git repository or `--no-git` is given.
 
