@@ -245,7 +245,7 @@ if grep -qE "Assembling hello-world \(0 of [0-9]+ changed\)" "$work/stderr"; the
 else
   fail "unchanged assembly is not assembled again" "$(cat "$work/stderr")"
 fi
-printf '// a comment\n' >> "$work/ffi-stdlib/main.silica"
+printf '// a comment\n' >> "$work/ffi-stdlib/dangerous_listen.silica"
 expect "run FFI program after an edit"  0 "listening"     -- "$cli" run "$work/ffi-stdlib"
 expect_step "kept FFI archive is not rebuilt"    Building  0
 cp "$work/broken/"*.silica "$work/hello-world/main.silica"
@@ -639,6 +639,64 @@ mkdir -p "$work/proj"
 cp "$work/hello-world/main.silica" "$work/proj/main.silica"
 cp "$work/hello-world/main.silica" "$work/proj/proj_test.silica"
 expect "build skips *_test.silica files" 0 ""            -- "$cli" build "$work/proj"
+
+# A folder build compiles only the modules main reaches through `use`: an installed extension
+# that only the tests use (ext/test/ here) stays out of the program. It would not compile if it
+# were built, so the build passing shows it was left out.
+mkdir -p "$work/reach/ext/test" "$work/reach/lib"
+cat > "$work/reach/main.silica" <<'EOF'
+use greet;
+
+fn main() -> atom {
+    sequence proc[device_io]
+        _: atom <- println(greet@hello())
+    produces
+        pure :ok
+    end
+}
+EOF
+cat > "$work/reach/lib/greet.silica" <<'EOF'
+export hello/0;
+
+fn hello() -> string {
+    "hello from lib"
+}
+EOF
+printf 'this is not Silica\n' > "$work/reach/ext/test/test.silica"
+expect "build follows use into subfolders" 2 "hello from lib" -- "$cli" run "$work/reach"
+if [ "$(cat "$work/reach/.silica-build/reach/.units" 2>/dev/null)" = "$(printf 'main.silica\nlib/greet.silica')" ]; then
+  pass "build leaves out modules main does not use"
+else
+  fail "build leaves out modules main does not use" "$(cat "$work/reach/.silica-build/reach/.units" 2>/dev/null)"
+fi
+
+# A test (a single-file build) finds the installed extensions it uses in the project's ext/,
+# from a subfolder too, including the modules those extensions use in turn.
+mkdir -p "$work/exttest/ext/check/inner" "$work/exttest/src"
+cat > "$work/exttest/ext/check/check.silica" <<'EOF'
+use check_status;
+
+export ok/0;
+
+fn ok() -> atom {
+    check_status@status()
+}
+EOF
+cat > "$work/exttest/ext/check/inner/check_status.silica" <<'EOF'
+export status/0;
+
+fn status() -> atom {
+    :ok
+}
+EOF
+cat > "$work/exttest/src/thing_test.silica" <<'EOF'
+use check;
+
+fn main() -> atom {
+    check@ok()
+}
+EOF
+expect "test finds modules in ext/"     0 ""              -- "$cli" test "$work/exttest/src"
 
 # --- argument handling of silica compiler -----------------------------------------------
 
