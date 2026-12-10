@@ -431,6 +431,126 @@ else
   pass "source tree stays clean"
 fi
 
+# --- an installed extension's own FFI wrapper (ext/<name>/dangerous_exposure_source/) ---------
+# The build finds the sidecar and C source the extension ships, with no link in the project; the
+# project's own file of the same path wins, and its archive is rebuilt when the source changes.
+# The program exits with 40 + 2 as the C function computes it.
+ffx="$work/ffi-ext"
+mkdir -p "$ffx/ext/adder/dangerous_exposure_source/adder"
+cat > "$ffx/ext/adder/dangerous_exposure_source/adder/silica_adder.c" <<'EOF'
+#include <stdint.h>
+typedef struct { int64_t tag; int64_t value; int64_t error_code; } silica_adder_tagged;
+silica_adder_tagged silica_adder_add(int64_t a, int64_t b) {
+    silica_adder_tagged r = { 0, a + b, 0 };
+    return r;
+}
+EOF
+cat > "$ffx/ext/adder/dangerous_exposure_source/adder/silica_adder_wrapper.meta" <<'EOF'
+link_library: "silica_adder"
+
+wrapper silica_adder_add {
+    symbol: "silica_adder_add"
+    result: "tagged_result"
+    error_domain: "dangerous_adder"
+}
+EOF
+cat > "$ffx/ext/adder/dangerous_adder.silica" <<'EOF'
+module dangerous_adder;
+
+wrapper_meta "dangerous_exposure_source/adder/silica_adder_wrapper.meta";
+
+export worker/2;
+
+foreign c_wrapper "silica_adder_add"
+fn add_raw(a: int64, b: int64) -> { tag: int64, value: int64, error_code: int64 };
+
+fn req_to(msg: (:add, actor_ref, int64, int64)) -> actor_ref {
+    case msg of { (:add, r: actor_ref, _a: int64, _b: int64) -> r }
+}
+
+fn req_a(msg: (:add, actor_ref, int64, int64)) -> int64 {
+    case msg of { (:add, _r: actor_ref, a: int64, _b: int64) -> a }
+}
+
+fn req_b(msg: (:add, actor_ref, int64, int64)) -> int64 {
+    case msg of { (:add, _r: actor_ref, _a: int64, b: int64) -> b }
+}
+
+fn worker(msg: (:add, actor_ref, int64, int64), state: int64) -> (:no_reply, int64) {
+    sequence proc[external_danger, concurrency]
+        to: actor_ref <- req_to(msg);
+        a: int64 <- req_a(msg);
+        b: int64 <- req_b(msg);
+        res: { tag: int64, value: int64, error_code: int64 } <- add_raw(a, b);
+        _: boolean <- cast(to, (:sum, res.value) impl ActorMessage {})
+    produces
+        pure (:no_reply, state + 1)
+    end
+}
+EOF
+cat > "$ffx/dangerous_main.silica" <<'EOF'
+module dangerous_main;
+
+use dangerous_adder;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(_report: string, state: int64) -> (:no_reply, int64) {
+    (:no_reply, state)
+}
+
+fn client(msg: (:sum, int64), state: int64) -> (:no_reply, int64) {
+    case msg of {
+        (:sum, raw: int64) -> {
+            sequence proc[transport, concurrency]
+                rc: (:ok, int64) | (:rejected, atom) <- recreate(raw);
+                n: int64 <- case rc of { (:ok, v: int64) -> v; (:rejected, _w: atom) -> 0 - 1 };
+                _: boolean <- cast_exit(n)
+            produces
+                pure (:no_reply, state)
+            end
+        }
+    }
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        _w: dangerous_actor_ref <- spawn_dangerous_registered(0, dangerous_adder@worker, :dangerous_adder_worker, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        me: actor_ref <- spawn(0, client, stack_policy(0, :release_on_return), state_policy(:keep_state_area));
+        _: boolean <- cast_dangerous_registered(:dangerous_adder_worker, (:add, me, 40, 2) impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+EOF
+expect "extension's FFI wrapper found in ext/"    42 "" -- "$cli" run "$ffx"
+expect_step "extension's C archive is built"      Building 1
+expect "extension's archive is kept"              42 "" -- "$cli" run "$ffx"
+expect_step "extension's archive is not rebuilt"  Building 0
+mkdir -p "$ffx/dangerous_exposure_source/adder"
+sed 's/a + b, 0/a * b, 0/' "$ffx/ext/adder/dangerous_exposure_source/adder/silica_adder.c" \
+  > "$ffx/dangerous_exposure_source/adder/silica_adder.c"
+touch -t 202001010000 "$ffx/dangerous_exposure_source/adder/silica_adder.c"  # older than the archive
+expect "project's own C source wins over ext/"    80 "" -- "$cli" run "$ffx"
+rm -rf "$ffx/dangerous_exposure_source"
+expect "archive rebuilt when ext/ is used again"  42 "" -- "$cli" run "$ffx"
+# The older way to reach it, a project link to the extension's folder, still builds, and the
+# build writes nothing into ext/ through it.
+mkdir -p "$ffx/dangerous_exposure_source"
+ln -s ../ext/adder/dangerous_exposure_source/adder "$ffx/dangerous_exposure_source/adder"
+expect "project link to ext/ still builds"        42 "" -- "$cli" run "$ffx"
+expect "project link to ext/ builds again"        42 "" -- "$cli" run "$ffx"
+if [ "$(LC_ALL=C ls "$ffx/ext/adder/dangerous_exposure_source/adder" | tr '\n' ' ')" = "silica_adder.c silica_adder_wrapper.meta " ]; then
+  pass "ext/ is left as installed"
+else
+  fail "ext/ is left as installed" "$(ls -la "$ffx/ext/adder/dangerous_exposure_source/adder")"
+fi
+
 # --- update --golden (gh is stubbed; no network) --------------------------
 
 gold="$work/golden"
