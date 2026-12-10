@@ -92,7 +92,7 @@ silica install example           # download the latest release zip of extension-
                                  # and list it in ./silica.bom, from which a build reinstalls it
 silica install example -v v0.1.0 # that release instead of the latest
 silica install owner/name        # an extension in another GitHub account, by its repository name
-silica install https://example.com/lib.zip   # or any zip, by URL or path
+silica install https://example.com/lib.zip   # or any zip, by URL or path (a package needs a CBOM, see below)
 silica init                      # start a new project here, with AI agent skills
 silica init --extension sensor-filters # start extension-sensor-filters (a library for silica install) from the template
 silica compiler                  # clone the Silica compiler source into ~/.silica/src/silica
@@ -198,7 +198,7 @@ silica init --extension sensor-filters --from ./extension-template.zip   # a tem
 
 Every extension's name starts with `extension-`: it is the name of the GitHub repository the extension is released from. `silica init --extension` adds the prefix when the folder name or `--name` lacks it, and `silica install` adds it to a plain package name, so `silica install sensor-filters` and `silica install extension-sensor-filters` both download the latest release of `Silica-Language-and-Compiler/extension-sensor-filters` into `./ext/sensor-filters/`. An `owner/name` is used as written: `silica install someone/extension-sensor-filters`. The folder under `./ext/` never carries the prefix, whichever way the package was named (a zip file or URL included).
 
-It downloads the template release's `extension-template.zip` (checked against its `.sha256`), unpacks it, and renames the template to the new extension in every text file except the license and the GitHub workflows: `[package].name` in `silica.bom`, the README and `SPEC.md`. The version in `silica.bom` starts at 0.1.0. It then runs `git init`, unless the folder is already in a git repository or `--no-git` is given.
+It downloads the template release's `extension-template.zip` (checked against its `.sha256`), unpacks it, and renames the template to the new extension in every text file except the license and the GitHub workflows: `[package].name` in `silica.bom`, the README, `SPEC.md` and the files in `contract/`. The version in `silica.bom` starts at 0.1.0, and the CBOM gets a serial number of its own. It then runs `git init`, unless the folder is already in a git repository or `--no-git` is given.
 
 The new project holds:
 
@@ -206,6 +206,8 @@ The new project holds:
 | ---- | ---------- |
 | `silica.bom` | The bill of materials: name, version, compilers and targets, exported modules, dependencies, release contents |
 | `SPEC.md` | The library's specification, numbered like the language specification, for people and AI agents. It ships in the release zip |
+| `contract/cbom.cdx.json` | The [cryptography bill of materials](#cryptography-bills-of-materials) (CBOM), for machines. `silica install` requires it |
+| `contract/cryptography.md` | The same facts, for people |
 | `src/` | A sample module, `example_math.silica`, and its test, `example_math_test.silica` (`silica test src`) |
 | `examples/` | A program that uses the extension through `ext/`, the way its users will |
 | `tools/package.sh` | Builds `dist/<name>.zip` from `silica.bom`, and refuses to ship an exported module that `SPEC.md` does not describe |
@@ -232,6 +234,25 @@ Commit `silica.bom`, and leave `ext/` out of git. `silica build`, `silica run` a
 When everything is in place, nothing is downloaded. An extension's own dependencies (in its `silica.bom`) are installed too; where both name the same extension, the project's version wins. Extensions in `ext/` that the file doesn't list are left alone, and so is one that is a symbolic link (to a checkout you are working on, say).
 
 A folder build reads the `silica.bom` directly in that folder. A single file, or a test, uses the nearest one in its folder or above, up to the repository root. An extension's `silica.bom` has more sections, which describe its release; see below.
+
+### Cryptography bills of materials
+
+Every package must list the cryptography it uses, in a cryptography bill of materials (CBOM): a [CycloneDX](https://cyclonedx.org/capabilities/cbom/) JSON file at `contract/cbom.cdx.json` in its zip. `silica install` refuses a package that has none, whether it comes from a release, a URL or a path, and so do `silica build`, `silica run` and `silica test` when they install what `silica.bom` lists:
+
+```
+error: refusing to install shapes: https://.../shapes.zip has no CBOM
+  Every package must list the cryptography it uses in contract/cbom.cdx.json (CycloneDX).
+  Use a release that has one, or ask its publisher for one. Nothing was changed.
+```
+
+A refused package changes neither its folder under `ext/` nor `silica.bom`, and no option turns the check off. A package already in `ext/` is not checked again.
+
+- **You use the package:** install a release that has a CBOM. If `silica.bom` lists an older one, `silica install <name>` moves it to the latest.
+- **You publish the package:** add the file, and ship it in the release zip. `silica init --extension` starts a new extension with both; [extension-example](https://github.com/Silica-Language-and-Compiler/extension-example) shows what they look like. A package that uses no cryptography still needs the file, to say so.
+
+The CLI checks that the file is there and is CycloneDX, not that what it says is complete or true.
+
+A release that publishes a `<zip>.sha256` is also checked against it, and refused when it does not match. One without a checksum is installed as it is.
 
 ### Library modules
 
