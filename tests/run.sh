@@ -533,13 +533,20 @@ fcws() { (cd "$work/ws" && PATH="$work/fakecurl:$PATH" "$cli" "$@"); }
 expect "install a short extension name" 0 ""             -- fcws install example
 [ "$(tail -n 1 "$work/fakecurl/log")" = "Silica-Language-and-Compiler/extension-example" ] \
   && pass "install adds the extension- prefix" || fail "install adds the extension- prefix" "$(cat "$work/fakecurl/log")"
-[ -f "$work/ws/ext/extension-example/sub/a.silica" ] && pass "install unpacks into ext/extension-<name>" || fail "install unpacks into ext/extension-<name>"
+[ -f "$work/ws/ext/example/sub/a.silica" ] && pass "install unpacks into ext/<name> without extension-" || fail "install unpacks into ext/<name> without extension-"
+[ ! -e "$work/ws/ext/extension-example" ] && pass "install makes no ext/extension-<name>" || fail "install makes no ext/extension-<name>"
 expect "install a full extension name" 0 ""              -- fcws install extension-example
 [ "$(tail -n 1 "$work/fakecurl/log")" = "Silica-Language-and-Compiler/extension-example" ] \
   && pass "install keeps an existing extension- prefix" || fail "install keeps an existing extension- prefix" "$(cat "$work/fakecurl/log")"
 expect "install owner/name"            0 ""              -- fcws install someone/example
 [ "$(tail -n 1 "$work/fakecurl/log")" = "someone/example" ] \
   && pass "install takes owner/name as written" || fail "install takes owner/name as written" "$(cat "$work/fakecurl/log")"
+rm -rf "$work/ws/ext/example"
+expect "install owner/extension-name"  0 ""              -- fcws install someone/extension-example
+[ -f "$work/ws/ext/example/sub/a.silica" ] && pass "install owner/extension-name into ext/<name>" || fail "install owner/extension-name into ext/<name>"
+cp "$work/examplepkg.zip" "$work/extension-zipped.zip"
+expect "install an extension- zip"     0 ""              -- inws install "$work/extension-zipped.zip"
+[ -f "$work/ws/ext/zipped/sub/a.silica" ] && pass "install a zip drops extension- from the folder" || fail "install a zip drops extension- from the folder"
 
 # --- silica init --extension: a new extension from a template zip ---------------------
 

@@ -6,7 +6,7 @@
 #   silica sildat <in> <out>        pack a text file (or a folder of them) into Silica store backings
 #   silica test <folder-or-file>    build and run the *_test.silica programs under it
 #   silica compiler [--build]       clone the compiler source (and build it)
-#   silica install <pkg> [-v ver]   download a release zip into ./ext/extension-<pkg>/
+#   silica install <pkg> [-v ver]   download a release zip into ./ext/<pkg>/
 #   silica init [dir]               start a new project, with AI agent skills
 #   silica init --extension [dir]   start a new extension from the extension template
 #   silica update                   update the CLI, every installed compiler, the specification and stdlib
@@ -86,12 +86,13 @@ Commands:
   compiler --build
                   Also build the compiler from that source, seeded with the compiler
                   silica uses. Prints the new binary (binaries/silica-compiler).
-  install <pkg>   Download the latest release zip of an extension into ./ext/<repo>/.
+  install <pkg>   Download the latest release zip of an extension into ./ext/<name>/,
+                  <name> being the repository's name without its extension- prefix.
                   A plain name is the repository extension-<pkg> of
                   Silica-Language-and-Compiler (`install example` and
-                  `install extension-example` both mean extension-example); owner/name
-                  is that repository as written. A .zip URL (http, https, file) or a
-                  path to a zip works too.
+                  `install extension-example` both mean extension-example, installed
+                  into ./ext/example/); owner/name is that repository as written. A
+                  .zip URL (http, https, file) or a path to a zip works too.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
   init [<folder>]
@@ -2325,7 +2326,8 @@ cmd_compiler() {
 }
 
 # ---------------------------------------------------------------------------
-# silica install: a package's release zip, unpacked into ./ext/<name>/
+# silica install: a package's release zip, unpacked into ./ext/<name>/, <name> without the
+# extension- prefix (extension-path installs into ./ext/path/)
 
 # A folder name for a package, owner or repository: letters, digits, dot, dash and underscore.
 valid_name() {
@@ -2349,9 +2351,11 @@ fetch_zip() { # fetch_zip <source> <file>
 }
 
 # Downloads (or copies) a zip and unpacks its contents into ./ext/<name>/, replacing what was
-# there. <source> is an http(s) or file URL, or a path to a zip file.
+# there; <name> loses an extension- prefix. <source> is an http(s) or file URL, or a path to a
+# zip file.
 install_zip() { # install_zip <source> <name>
-  local src="$1" name="$2" tmp dest
+  local src="$1" name="${2#"$SILICA_EXTENSION_PREFIX"}" tmp dest
+  valid_name "$name" || die "cannot install into ext/$name: not a plain folder name"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-install.XXXXXX")" || die "cannot create a temporary folder"
   fetch_zip "$src" "$tmp/package.zip" || { rm -rf "$tmp"; exit 1; }
   mkdir -p "$tmp/unpacked"

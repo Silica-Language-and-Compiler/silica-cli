@@ -88,7 +88,7 @@ silica run my_app -- arg1 arg2   # arguments after -- go to the program
 silica build my_app -o bin/app   # choose where the executable goes
 silica build my_app --target linux-aarch64   # generate code for another platform or a board
 silica test my_app               # build and run every *_test.silica under a folder (a test passes on :ok)
-silica install example           # download the latest release zip of extension-example into ./ext/extension-example/
+silica install example           # download the latest release zip of extension-example into ./ext/example/
 silica install example -v v0.1.0 # that release instead of the latest
 silica install owner/name        # an extension in another GitHub account, by its repository name
 silica install https://example.com/lib.zip   # or any zip, by URL or path
@@ -195,7 +195,7 @@ silica init --extension sensor-filters -v v0.1.0  # that release of the template
 silica init --extension sensor-filters --from ./extension-template.zip   # a template zip, by path or URL
 ```
 
-Every extension's name starts with `extension-`: it is the name of the GitHub repository the extension is released from. `silica init --extension` adds the prefix when the folder name or `--name` lacks it, and `silica install` adds it to a plain package name, so `silica install sensor-filters` and `silica install extension-sensor-filters` both download the latest release of `Silica-Language-and-Compiler/extension-sensor-filters` into `./ext/extension-sensor-filters/`. An `owner/name` is used as written: `silica install someone/extension-sensor-filters`.
+Every extension's name starts with `extension-`: it is the name of the GitHub repository the extension is released from. `silica init --extension` adds the prefix when the folder name or `--name` lacks it, and `silica install` adds it to a plain package name, so `silica install sensor-filters` and `silica install extension-sensor-filters` both download the latest release of `Silica-Language-and-Compiler/extension-sensor-filters` into `./ext/sensor-filters/`. An `owner/name` is used as written: `silica install someone/extension-sensor-filters`. The folder under `./ext/` never carries the prefix, whichever way the package was named (a zip file or URL included).
 
 It downloads the template release's `extension-template.zip` (checked against its `.sha256`), unpacks it, and renames the template to the new extension in every text file except the license and the GitHub workflows: `[package].name` in `silica.bom`, the README and `SPEC.md`. The version in `silica.bom` starts at 0.1.0. It then runs `git init`, unless the folder is already in a git repository or `--no-git` is given.
 
