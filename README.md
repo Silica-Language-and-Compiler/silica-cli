@@ -83,7 +83,7 @@ To uninstall, delete `~/.silica`.
 ```bash
 silica build hello.silica        # compile, assemble and link an executable
 silica run hello.silica          # build, then execute
-silica run my_app/               # a project folder; main.silica is the entry point
+silica run my_app/               # a project folder; main.silica and the modules it uses (*_test.silica left out)
 silica run my_app -- arg1 arg2   # arguments after -- go to the program
 silica build my_app -o bin/app   # choose where the executable goes
 silica build my_app --target linux-aarch64   # generate code for another platform or a board

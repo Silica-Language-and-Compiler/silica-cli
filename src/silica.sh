@@ -60,7 +60,9 @@ usage() {
 Usage: silica <command> [options] <file-or-folder>
 
 Commands:
-  build <path>    Compile <path> (a .silica file or a project folder) to an executable
+  build <path>    Compile <path> (a .silica file or a project folder) to an executable.
+                  A folder compiles main.silica and the modules it uses (ext/ included);
+                  *_test.silica files and modules nothing uses are left out.
   run <path>      Build <path>, then execute it (extra args after -- go to the program)
   update          Update silica itself to the latest silica-cli release (when it was
                   installed by install.sh), then bring every compiler in ~/.silica/bin
@@ -627,6 +629,67 @@ list_units() {
       -o -type f -name '*.silica' ! -name '*_test.silica' -print) | sed 's|^\./||' | LC_ALL=C sort -u
 }
 
+# The units of <all-units-file> (paths relative to <root>) that <entry> needs: the entry, then
+# every unit whose module it uses, directly or through another unit. Every unit carrying a used
+# module's name is taken, so a name defined twice still reaches topo_sort's duplicate check.
+# A `use` that no unit satisfies is left for the standard library (or the compiler's error).
+reachable_units() { # reachable_units <root> <entry> <all-units-file>
+  local root="$1" entry="$2" all="$3" mod path reach_queue reach_new
+  local seen=$'\n'"$entry"$'\n'
+  printf '%s\n' "$entry"
+  reach_queue=("$entry")
+  while [ ${#reach_queue[@]} -gt 0 ]; do
+    reach_new=()
+    for mod in $(cd "$root" && used_modules "${reach_queue[@]}"); do
+      while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        case "$seen" in *$'\n'"$path"$'\n'*) continue ;; esac
+        seen="$seen$path"$'\n'
+        printf '%s\n' "$path"
+        reach_new+=("$path")
+      done < <(grep -E "(^|/)$mod\.silica\$" "$all" || true)
+    done
+    reach_queue=("${reach_new[@]+"${reach_new[@]}"}")
+  done
+}
+
+# The ext/ folder of the project that holds <dir>: the nearest one in <dir> or a folder above
+# it, looking no higher than the repository root (the first folder with a .git). Empty if none.
+find_ext_dir() { # find_ext_dir <dir>
+  local dir="$1"
+  while :; do
+    if [ -d "$dir/ext" ]; then printf '%s\n' "$dir/ext"; return 0; fi
+    if [ -e "$dir/.git" ] || [ "$dir" = / ]; then return 0; fi
+    dir="$(dirname "$dir")"
+  done
+}
+
+# Links the installed extension modules (ext/<pkg>/.../<module>.silica) that the units of a
+# single-file build use, directly or through each other, into <build_dir>/.ext/, and lists them
+# in <units-file>. A `use` the build already satisfies is left alone; one that no extension
+# satisfies is left for the standard library. *_test.silica files under ext/ are not modules.
+link_ext_units() { # link_ext_units <root> <build_dir> <units-file>
+  local root="$1" build_dir="$2" units_file="$3" ext mods mod path added=1
+  ext="$(find_ext_dir "$root")"
+  [ -n "$ext" ] || return 0
+  ext="$(abs_path "$ext")"
+  while [ "$added" -eq 1 ]; do
+    added=0
+    mods="$(cd "$build_dir" && units=() && while IFS= read -r u; do units+=("$u"); done < .units && used_modules "${units[@]}")"
+    for mod in $mods; do
+      grep -qE "(^|/)$mod\.silica\$" "$units_file" && continue
+      while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        mkdir -p "$build_dir/.ext/$(dirname "$path")"
+        ln -s "$ext/$path" "$build_dir/.ext/$path"
+        printf '%s\n' ".ext/$path" >> "$units_file"
+        added=1
+      done < <(cd "$ext" && find . \( -name "$BUILD_DIR_NAME" -o -name .git \) -prune \
+                 -o -type f -name "$mod.silica" -print | sed 's|^\./||' | LC_ALL=C sort)
+    done
+  done
+}
+
 # Modules named by `use` lines in the given files (one per line, unique).
 used_modules() {
   awk '/^[[:space:]]*use[[:space:]]+/ {
@@ -1031,7 +1094,12 @@ $(printf '  %s\n' $candidates)" ;;
 
   local units_file="$build_dir/.units"
   if [ -d "$target" ]; then
-    list_units "$root" > "$units_file"
+    # A folder: the entry plus the project modules it (transitively) uses, found anywhere under
+    # the folder, ext/ included. A module nothing reaches is not compiled, so an installed
+    # extension that only tests use (ext/test/, say) stays out of the program.
+    local all_file="$build_dir/.all_units"
+    list_units "$root" > "$all_file"
+    reachable_units "$root" "$entry" "$all_file" > "$units_file"
   else
     # A single file: the file itself plus any sibling modules it (transitively) uses.
     printf '%s\n' "$entry" > "$units_file"
@@ -1054,6 +1122,10 @@ $(printf '  %s\n' $candidates)" ;;
     mkdir -p "$build_dir/$(dirname "$unit")"
     ln -s "$root/$unit" "$build_dir/$unit"
   done < "$units_file"
+
+  # A single file (a test, usually) also gets the installed extensions it uses. A folder build
+  # already has them: they are under the folder.
+  [ -d "$target" ] || link_ext_units "$root" "$build_dir" "$units_file"
 
   # Library modules from SILICA_STDLIB for any `use` the project does not satisfy itself.
   ensure_stdlib "$build_dir"
