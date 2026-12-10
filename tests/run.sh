@@ -507,6 +507,40 @@ expect "install rejects -v for a zip"  1 ""              -- inws install "$work/
 expect "install needs a package"       1 ""              -- inws install
 expect "install rejects a bad name"    1 ""              -- inws install a/b/c
 
+# A plain name is the extension's repository with or without the extension- prefix; owner/name is
+# taken as written. A fake curl answers the GitHub API from a local zip and logs what was asked.
+mkdir -p "$work/fakecurl"
+real_curl="$(command -v curl)"
+cat > "$work/fakecurl/curl" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  case "\$a" in
+    https://api.github.com/repos/*/releases/latest)
+      repo="\${a#https://api.github.com/repos/}"; repo="\${repo%/releases/latest}"
+      printf '%s\n' "\$repo" >> "$work/fakecurl/log"
+      printf '{\n  "tag_name": "v1.2.3",\n  "browser_download_url": "file://$work/pkgs/%s.zip"\n}\n' "\${repo#*/}"
+      exit 0 ;;
+  esac
+done
+exec "$real_curl" "\$@"
+EOF
+chmod +x "$work/fakecurl/curl"
+mkdir -p "$work/pkgs"
+for r in extension-example example; do cp "$work/examplepkg.zip" "$work/pkgs/$r.zip"; done
+fcws() { (cd "$work/ws" && PATH="$work/fakecurl:$PATH" "$cli" "$@"); }
+
+: > "$work/fakecurl/log"
+expect "install a short extension name" 0 ""             -- fcws install example
+[ "$(tail -n 1 "$work/fakecurl/log")" = "Silica-Language-and-Compiler/extension-example" ] \
+  && pass "install adds the extension- prefix" || fail "install adds the extension- prefix" "$(cat "$work/fakecurl/log")"
+[ -f "$work/ws/ext/extension-example/sub/a.silica" ] && pass "install unpacks into ext/extension-<name>" || fail "install unpacks into ext/extension-<name>"
+expect "install a full extension name" 0 ""              -- fcws install extension-example
+[ "$(tail -n 1 "$work/fakecurl/log")" = "Silica-Language-and-Compiler/extension-example" ] \
+  && pass "install keeps an existing extension- prefix" || fail "install keeps an existing extension- prefix" "$(cat "$work/fakecurl/log")"
+expect "install owner/name"            0 ""              -- fcws install someone/example
+[ "$(tail -n 1 "$work/fakecurl/log")" = "someone/example" ] \
+  && pass "install takes owner/name as written" || fail "install takes owner/name as written" "$(cat "$work/fakecurl/log")"
+
 # --- silica init --extension: a new extension from a template zip ---------------------
 
 mkdir -p "$work/tpl/src" "$work/tpl/tools" "$work/tpl/.github/workflows"
@@ -531,16 +565,18 @@ with zipfile.ZipFile(dest, "w") as z:
 
 expect "init --extension from a zip"   0 ""              -- inws init --extension my-ext --from "$work/template.zip" --no-git
 new_ext="$work/ws/my-ext"
-grep -q '^name = "my-ext"' "$new_ext/silica.bom" && pass "init renames the package" || fail "init renames the package" "$(cat "$new_ext/silica.bom")"
+grep -q '^name = "extension-my-ext"' "$new_ext/silica.bom" && pass "init renames the package, with the extension- prefix" || fail "init renames the package, with the extension- prefix" "$(cat "$new_ext/silica.bom")"
 grep -q '^version = "0.1.0"' "$new_ext/silica.bom" && pass "init resets the version" || fail "init resets the version"
-grep -q '^# my-ext$' "$new_ext/README.md" && pass "init renames in the README" || fail "init renames in the README"
+grep -q '^# extension-my-ext$' "$new_ext/README.md" && pass "init renames in the README" || fail "init renames in the README"
 grep -q 'extension-example' "$new_ext/.github/workflows/release.yml" && pass "init leaves the workflows alone" || fail "init leaves the workflows alone"
 [ -x "$new_ext/tools/package.sh" ] && pass "init makes scripts executable" || fail "init makes scripts executable"
 [ -f "$new_ext/src/example_math.silica" ] && pass "init strips the zip's top folder" || fail "init strips the zip's top folder"
 [ ! -e "$new_ext/.git" ] && pass "init --no-git skips git" || fail "init --no-git skips git"
 expect "init refuses a non-empty folder" 1 ""            -- inws init --extension my-ext --from "$work/template.zip"
 expect "init --name"                   0 ""              -- inws init --extension named-dir --name other-name --from "$work/template.zip" --no-git
-grep -q '^name = "other-name"' "$work/ws/named-dir/silica.bom" && pass "init --name names the package" || fail "init --name names the package"
+grep -q '^name = "extension-other-name"' "$work/ws/named-dir/silica.bom" && pass "init --name names the package" || fail "init --name names the package"
+expect "init keeps an extension- prefix" 0 ""            -- inws init --extension extension-pre --from "$work/template.zip" --no-git
+grep -q '^name = "extension-pre"' "$work/ws/extension-pre/silica.bom" && pass "init does not double the prefix" || fail "init does not double the prefix" "$(cat "$work/ws/extension-pre/silica.bom")"
 expect "init rejects a bad name"       1 ""              -- inws init --extension "bad name" --from "$work/template.zip"
 expect "init rejects -v with --from"   1 ""              -- inws init --extension v-and-from --from "$work/template.zip" -v 1.0
 expect "init rejects a zip without silica.bom" 1 ""      -- inws init --extension not-tpl --from "$work/examplepkg.zip"
