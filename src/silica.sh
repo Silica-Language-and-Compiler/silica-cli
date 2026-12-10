@@ -718,10 +718,13 @@ ensure_stdlib() { # ensure_stdlib <build_dir>
 
 # FFI wrapper sidecars. The compiler reads a module's `wrapper_meta "<path>"` relative to the
 # build directory, so the project's own dangerous_exposure_source/ is mirrored there file by
-# file (its folders stay real, so archives built later never land in the source tree). A sidecar
-# the project does not provide (a library module's) is taken from SILICA_STDLIB by file name.
+# file (its folders stay real, so archives built later never land in the source tree). Then
+# each installed extension's ext/<name>/dangerous_exposure_source/ is mirrored the same way, for
+# the files the project does not provide (FFI wrapper specification §14.1: a library keeps its
+# sidecars beside its modules). A sidecar still missing (a standard library module's) is taken
+# from SILICA_STDLIB by file name.
 link_ffi_sidecars() { # link_ffi_sidecars <root> <build_dir>
-  local root="$1" build_dir="$2" f meta lib
+  local root="$1" build_dir="$2" f meta lib ext_src dest parent want base
   if [ -d "$root/dangerous_exposure_source" ]; then
     while IFS= read -r f; do
       mkdir -p "$build_dir/dangerous_exposure_source/$(dirname "$f")"
@@ -729,6 +732,23 @@ link_ffi_sidecars() { # link_ffi_sidecars <root> <build_dir>
       ln -s "$root/dangerous_exposure_source/$f" "$build_dir/dangerous_exposure_source/$f"
     done < <(cd "$root/dangerous_exposure_source" && find . \( -type f -o -type l \) | sed 's|^\./||')
   fi
+  for ext_src in "$root"/ext/*/dangerous_exposure_source; do
+    [ -d "$ext_src" ] || continue
+    mkdir -p "$build_dir/dangerous_exposure_source"
+    base="$(cd "$build_dir/dangerous_exposure_source" && pwd -P)"
+    while IFS= read -r f; do
+      dest="$build_dir/dangerous_exposure_source/$f"
+      [ -L "$dest" ] && continue  # the project, or an extension listed earlier, provides it
+      # A folder the project links in whole (an older way to reach ext/) provides it as well:
+      # nothing is written through such a link.
+      parent="$(dirname "$dest")"
+      want="$base"; [ "$(dirname "$f")" = . ] || want="$base/$(dirname "$f")"
+      [ -d "$parent" ] && [ "$(cd "$parent" && pwd -P)" != "$want" ] && continue
+      mkdir -p "$parent"
+      rm -f "$dest"  # an archive an earlier build made
+      ln -s "$ext_src/$f" "$dest"
+    done < <(cd "$ext_src" && find . \( -type f -o -type l \) | sed 's|^\./||' | LC_ALL=C sort)
+  done
   [ -n "${SILICA_STDLIB:-}" ] || return 0
   while IFS= read -r meta; do
     case "$meta" in ''|/*|*..*) continue ;; esac
@@ -746,9 +766,10 @@ link_ffi_sidecars() { # link_ffi_sidecars <root> <build_dir>
 # `link_library: "<name>"` a sidecar declares (FFI wrapper specification, silica.link). One the
 # project ships is used as it is; a missing one is built from <name>.c beside the sidecar, which is
 # how the standard library keeps its C wrappers. With no such source the compiler reports E4034.
-# An archive an earlier build made is kept until its C source changes.
+# An archive an earlier build made is kept until its C source changes, or another source takes
+# its place (a project's own <name>.c in place of an extension's, say).
 build_ffi_archives() { # build_ffi_archives <build_dir> <cc> [cflags...]
-  local build_dir="$1" cc="$2" meta real name archive src
+  local build_dir="$1" cc="$2" meta real name archive src built
   shift 2
   [ -d "$build_dir/dangerous_exposure_source" ] || return 0
   while IFS= read -r meta; do
@@ -760,14 +781,21 @@ build_ffi_archives() { # build_ffi_archives <build_dir> <cc> [cflags...]
     while IFS= read -r name; do
       archive="$build_dir/dangerous_exposure_source/lib/lib$name.a"
       [ -L "$archive" ] && continue  # the project ships it
-      src="$(dirname "$real")/$name.c"
+      # The C source in the build folder beside the sidecar (the project's own when it gives
+      # one), else the one beside the sidecar's real file (a library's).
+      src="$(dirname "$meta")/$name.c"
+      [ -f "$src" ] || src="$(dirname "$real")/$name.c"
       [ -f "$src" ] || continue
-      [ -f "$archive" ] && ! [ "$src" -nt "$archive" ] && continue
+      # Kept while it was built from this same source file with this same content.
+      built="$src $("${SHA256[@]}" "$src" | cut -d' ' -f1)"
+      [ -f "$archive" ] && [ "$(cat "$build_dir/.ffi/$name.source" 2>/dev/null)" = "$built" ] && continue
       command -v ar >/dev/null 2>&1 || die "ar is required to build lib$name.a"
       step Building "lib$name.a"
       mkdir -p "$build_dir/.ffi" "$(dirname "$archive")"
       "$cc" -O2 "$@" -c "$src" -o "$build_dir/.ffi/$name.o" || die "compiling $src failed"
+      rm -f "$archive"
       ar rcs "$archive" "$build_dir/.ffi/$name.o" || die "creating lib$name.a failed"
+      printf '%s\n' "$built" > "$build_dir/.ffi/$name.source"
     done < <(sed -n 's/^[[:space:]]*link_library:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta")
   done < <(find -L "$build_dir/dangerous_exposure_source" -name '*.meta' 2>/dev/null | LC_ALL=C sort)
 }

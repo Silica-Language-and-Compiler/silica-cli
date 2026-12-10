@@ -223,6 +223,7 @@ To use a Silica checkout instead, point `SILICA_STDLIB` at its `compiler/stdlib`
 A `dangerous_*` module names its Fifi sidecar with `wrapper_meta "dangerous_exposure_source/..."`. Every `link_library` the sidecar declares needs a prebuilt archive at `dangerous_exposure_source/lib/lib<name>.a`. The build folder gets both:
 
 - the project's own `dangerous_exposure_source/`, mirrored file by file;
+- each installed extension's `ext/<name>/dangerous_exposure_source/`, mirrored the same way, for the files the project doesn't provide. An extension with a C wrapper therefore works as soon as `silica install` has put it in `ext/`, with no link to make;
 - any sidecar the project doesn't provide, found by file name under the library folder. The standard library's socket wrappers (`dangerous_sockets`, used by the `(:tcp)`, `(:udp)` and `(:serial)` carriers) come from here;
 - any missing archive, compiled from `<name>.c` beside its sidecar into the build folder, never into your sources.
 
