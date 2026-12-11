@@ -99,7 +99,9 @@ Commands:
                   .zip URL (http, https, file) or a path to a zip works too. The
                   extension and its version are recorded in ./silica.bom (created when
                   missing); commit that file, and a build of a fresh clone installs
-                  the same extensions.
+                  the same extensions. A package without a cryptography bill of
+                  materials (CBOM, contract/cbom.cdx.json) is refused, here and in a
+                  build, as is a release that does not match its .sha256.
   install <pkg> -v <version>
                   Download that release of <pkg> instead of the latest
   init [<folder>]
@@ -2484,18 +2486,44 @@ fetch_zip() { # fetch_zip <source> <file>
   esac
 }
 
+# Checks a downloaded file against the checksum that its release publishes at <sha-url>, the
+# output of sha256sum. Returns 1, with a message, when it differs or cannot be read.
+verify_sha256() { # verify_sha256 <file> <sha-url>
+  local want got
+  want="$(curl -fsSL "$2")" || { warn "download failed: $2"; return 1; }
+  want="$(lowercase "${want%%[[:space:]]*}")"
+  got="$("${SHA256[@]}" < "$1" | cut -d' ' -f1)"
+  [ -n "$want" ] && [ "$want" = "$got" ] || { warn "checksum mismatch: $2 does not match what was downloaded"; return 1; }
+}
+
+# Where every package keeps its cryptography bill of materials (CBOM).
+CBOM_FILE="contract/cbom.cdx.json"
+
+# Whether the unpacked package in <folder> holds a CycloneDX CBOM. A link does not count: it
+# could name any file on this machine.
+has_cbom() { # has_cbom <folder>
+  [ ! -L "$1/${CBOM_FILE%/*}" ] && [ ! -L "$1/$CBOM_FILE" ] && [ -f "$1/$CBOM_FILE" ] \
+    && grep -Eq '"bomFormat"[[:space:]]*:[[:space:]]*"CycloneDX"' "$1/$CBOM_FILE"
+}
+
 # Downloads (or copies) a zip and unpacks its contents into ./ext/<name>/, replacing what was
 # there; <name> loses an extension- prefix. <source> is an http(s) or file URL, or a path to a
 # zip file. <recorded> is how silica.bom names the source; ext/<name>/.silica-install keeps it,
 # followed by the files installed, so that a build can tell whether what silica.bom asks for is
-# there. Sets INSTALLED_NAME to <name> without the prefix.
-install_zip() { # install_zip <source> <name> <recorded>
-  local src="$1" name="${2#"$SILICA_EXTENSION_PREFIX"}" recorded="$3" tmp dest
+# there. Sets INSTALLED_NAME to <name> without the prefix. Stops, with nothing changed, when the
+# zip holds no CBOM or does not match the checksum at <sha-url> (empty: there is none).
+install_zip() { # install_zip <source> <name> <recorded> [<sha-url>]
+  local src="$1" name="${2#"$SILICA_EXTENSION_PREFIX"}" recorded="$3" sha_url="${4:-}" tmp dest
   valid_name "$name" || die "cannot install into ext/$name: not a plain folder name"
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/silica-install.XXXXXX")" || die "cannot create a temporary folder"
   fetch_zip "$src" "$tmp/package.zip" || { rm -rf "$tmp"; exit 1; }
+  [ -z "$sha_url" ] || verify_sha256 "$tmp/package.zip" "$sha_url" \
+    || { rm -rf "$tmp"; die "refusing to install $name: cannot verify $src. Nothing was changed."; }
   mkdir -p "$tmp/unpacked"
   unzip_to "$tmp/package.zip" "$tmp/unpacked" || { rm -rf "$tmp"; die "could not unpack $src"; }
+  has_cbom "$tmp/unpacked" || { rm -rf "$tmp"; die "refusing to install $name: $src has no CBOM
+  Every package must list the cryptography it uses in $CBOM_FILE (CycloneDX).
+  Use a release that has one, or ask its publisher for one. Nothing was changed."; }
 
   dest="ext/$name"
   mkdir -p ext || { rm -rf "$tmp"; die "cannot create ./ext"; }
@@ -2505,7 +2533,7 @@ install_zip() { # install_zip <source> <name> <recorded>
   rm -rf "${dest:?}/$INSTALL_RECORD"  # the zip may hold anything, a link by that name included
   { printf '%s\n' "$recorded"
     (cd "$dest" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)
-  } > "$tmp.record" && mv "$tmp.record" "$dest/$INSTALL_RECORD" || die "cannot write $dest/$INSTALL_RECORD"
+  } > "$tmp.record" && mv "$tmp.record" "$dest/$INSTALL_RECORD" || { rm -f "$tmp.record"; die "cannot write $dest/$INSTALL_RECORD"; }
   INSTALLED_NAME="$name"
   step Installed "$dest"
 }
@@ -2578,7 +2606,7 @@ install_release() { # install_release <owner> <repo> <version-or-empty> [<name> 
       "$SILICA_OFFICIAL_OWNER/$SILICA_EXTENSION_PREFIX"*) INSTALLED_SOURCE="$FOUND_TAG" ;;
     esac
   fi
-  install_zip "$FOUND_ZIP_URL" "${4:-$repo}" "$INSTALLED_SOURCE"
+  install_zip "$FOUND_ZIP_URL" "${4:-$repo}" "$INSTALLED_SOURCE" "$FOUND_SHA_URL"
 }
 
 # --- silica.bom [dependencies]: the extensions a project uses, one `name = "source"` line each
@@ -2819,7 +2847,9 @@ when missing: `silica init --extension sensor-filters` names it extension-sensor
 GitHub repository it is released from, and `silica install sensor-filters` installs it.
 
 The project gets a sample module (src/example_math.silica) and its test, SPEC.md (the
-specification users and AI agents read), silica.bom (the bill of materials), an example program,
+specification users and AI agents read), silica.bom (the bill of materials), a default
+cryptography bill of materials (contract/cbom.cdx.json, with a serial number of its own, and
+contract/cryptography.md; `silica install` requires the first), an example program,
 tools/package.sh, and a GitHub workflow that tests every push and releases each merge into main.
 
 Options for an extension:
@@ -2841,8 +2871,16 @@ Examples:
 EOF
 }
 
+# Prints a new UUID in lowercase, as CycloneDX wants it. Returns 1 when the system has none to give.
+new_uuid() {
+  local uuid
+  uuid="$(uuidgen 2>/dev/null || cat /proc/sys/kernel/random/uuid 2>/dev/null)"
+  [ -n "$uuid" ] || return 1
+  lowercase "$uuid"
+}
+
 cmd_init() {
-  local kind="" dest="" name="" version="" from="" git=1 skills=1 tmp root entry entries old want got f
+  local kind="" dest="" name="" version="" from="" git=1 skills=1 tmp root entry entries old uuid f
   while [ $# -gt 0 ]; do
     case "$1" in
       --extension) kind=extension; shift ;;
@@ -2893,10 +2931,8 @@ cmd_init() {
   else
     fetch_zip "$FOUND_ZIP_URL" "$tmp/template.zip" || { rm -rf "$tmp"; exit 1; }
     if [ -n "$FOUND_SHA_URL" ]; then
-      curl -fsSL -o "$tmp/template.zip.sha256" "$FOUND_SHA_URL" || { rm -rf "$tmp"; die "download failed: $FOUND_SHA_URL"; }
-      want="$(cut -d' ' -f1 < "$tmp/template.zip.sha256")"
-      got="$("${SHA256[@]}" < "$tmp/template.zip" | cut -d' ' -f1)"
-      [ -n "$want" ] && [ "$want" = "$got" ] || { rm -rf "$tmp"; die "checksum mismatch for $SILICA_TEMPLATE_ASSET"; }
+      verify_sha256 "$tmp/template.zip" "$FOUND_SHA_URL" \
+        || { rm -rf "$tmp"; die "cannot verify $SILICA_TEMPLATE_ASSET"; }
     fi
   fi
   mkdir -p "$tmp/unpacked"
@@ -2922,6 +2958,15 @@ cmd_init() {
   fi
   sed 's/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)"[^"]*"/\1"0.1.0"/' "$root/silica.bom" > "$root/silica.bom.silica-init" \
     && mv "$root/silica.bom.silica-init" "$root/silica.bom"
+  # Every CBOM has a serial number of its own, so the new extension's cannot be the template's.
+  if [ -f "$root/$CBOM_FILE" ] && [ ! -L "$root/$CBOM_FILE" ]; then
+    if uuid="$(new_uuid)"; then
+      sed "s/\(\"serialNumber\"[[:space:]]*:[[:space:]]*\)\"[^\"]*\"/\1\"urn:uuid:$uuid\"/" "$root/$CBOM_FILE" \
+        > "$root/$CBOM_FILE.silica-init" && mv "$root/$CBOM_FILE.silica-init" "$root/$CBOM_FILE"
+    else
+      warn "cannot make a UUID here; give $CBOM_FILE a new serialNumber yourself"
+    fi
+  fi
   # Not every unzip keeps the executable bit.
   find "$root" -type f -name '*.sh' -exec chmod +x {} +
 
@@ -2943,6 +2988,8 @@ Next:
 
 Then replace src/example_math.silica with your modules, list them in silica.bom
 [modules].exports, describe them in SPEC.md, and check [package].repository in silica.bom.
+List any cryptography they use in contract/cbom.cdx.json (the CBOM, which \`silica install\`
+requires) and contract/cryptography.md.
 Push it to a GitHub repository named $name. Each merge into main is released as
 $name.zip, which \`silica install <owner>/$name\` downloads (or \`silica install
 ${name#"$SILICA_EXTENSION_PREFIX"}\` when the owner is Silica-Language-and-Compiler).

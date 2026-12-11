@@ -616,7 +616,8 @@ expect "golden bad --run fails"         1 ""              -- ggh --run abc
 mkdir -p "$work/pkg/sub" "$work/ws"
 printf 'fn helper() -> atom { pure :ok }\n' > "$work/pkg/sub/a.silica"
 python3 -c 'import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "sub/a.silica"); z.close()' \
+z = zipfile.ZipFile(sys.argv[1], "w"); z.write(sys.argv[2], "sub/a.silica")
+z.writestr("contract/cbom.cdx.json", "{\"bomFormat\": \"CycloneDX\"}"); z.close()' \
   "$work/examplepkg.zip" "$work/pkg/sub/a.silica"
 inws() { (cd "$work/ws" && "$cli" "$@"); }
 
@@ -639,6 +640,8 @@ for a in "\$@"; do
       repo="\${a#https://api.github.com/repos/}"; repo="\${repo%/releases/latest}"
       printf '%s\n' "\$repo" >> "$work/fakecurl/log"
       printf '{\n  "tag_name": "v1.2.3",\n  "browser_download_url": "file://$work/pkgs/%s.zip"\n}\n' "\${repo#*/}"
+      [ ! -f "$work/pkgs/\${repo#*/}.zip.sha256" ] \\
+        || printf '  "browser_download_url": "file://$work/pkgs/%s.zip.sha256"\n' "\${repo#*/}"
       exit 0 ;;
   esac
 done
@@ -673,17 +676,21 @@ expect "install an extension- zip"     0 ""              -- inws install "$work/
 # A fake curl serves releases v1.0.0 and v2.0.0 (the latest) of any repository from local zips,
 # and logs each API request. answer/0's value tells which release a program was built with. The
 # zips carry no silica.bom, but for those of extension-needy, which depends on extension-answer.
+# A release lists a .sha256 when its zip has one beside it, or an empty <zip>.lists-sha256.
 bomt="$work/bom"
 mkdir -p "$bomt/bin" "$bomt/zips" "$bomt/app"
 python3 - "$bomt/zips" <<'EOF'
 import sys, zipfile
+CBOM = '{\n  "bomFormat": "CycloneDX",\n  "specVersion": "1.6"\n}\n'
 for v, n in (("v1.0.0", 11), ("v2.0.0", 22)):
     with zipfile.ZipFile("%s/%s.zip" % (sys.argv[1], v), "w") as z:
         z.writestr("answer.silica", "export answer/0;\n\nfn answer() -> int64 {\n    %d\n}\n" % n)
         z.writestr("SPEC.md", "spec\n")
+        z.writestr("contract/cbom.cdx.json", CBOM)
 with zipfile.ZipFile(sys.argv[1] + "/needy.zip", "w") as z:
     z.writestr("needy.silica", "use answer;\n\nexport twice/0;\n\nfn twice() -> int64 {\n    answer@answer() + answer@answer()\n}\n")
     z.writestr("silica.bom", '[package]\nname = "needy"\nversion = "2.0.0"\n\n[dependencies]\nanswer = "v1.0.0"\n')
+    z.writestr("contract/cbom.cdx.json", CBOM)
 EOF
 cat > "$bomt/bin/curl" <<EOF
 #!/usr/bin/env bash
@@ -695,6 +702,9 @@ for a in "\$@"; do
       zip="\$tag"; case "\$a" in */extension-needy/*) zip=needy ;; esac
       [ -f "$bomt/zips/\$zip.zip" ] && case "\$tag" in v*) ;; *) false ;; esac || exit 22
       printf '{\n  "tag_name": "%s",\n  "browser_download_url": "file://$bomt/zips/%s.zip"\n}\n' "\$tag" "\$zip"
+      for f in "$bomt/zips/\$zip.zip.sha256" "$bomt/zips/\$zip.zip.lists-sha256"; do
+        [ ! -f "\$f" ] || printf '  "browser_download_url": "file://$bomt/zips/%s.zip.sha256"\n' "\$zip"
+      done
       exit 0 ;;
   esac
 done
@@ -814,6 +824,95 @@ expect "build rejects a path as a name" 1 ""              -- bomcli build .
 printf '[dependencies]\nshapes = "someone/other"\n' > "$bom"
 expect "build rejects a repository without a version" 1 "" -- bomcli build .
 
+# --- silica install: a package needs a CBOM, and must match its release's checksum --------
+
+# Zips of the same module as above (answer/0 is 33), whose CBOM is missing or wrong. Releases
+# v3.0.0 and up are served by the fake curl.
+cbomt="$work/cbom"
+mkdir -p "$cbomt/app" "$cbomt/tmp"
+python3 - "$cbomt" "$bomt/zips" <<'EOF'
+import sys, zipfile
+MODULE = ("answer.silica", "export answer/0;\n\nfn answer() -> int64 {\n    33\n}\n")
+PATH, GOOD = "contract/cbom.cdx.json", '{\n  "bomFormat" : "CycloneDX"\n}\n'
+def link(name, target):
+    info = zipfile.ZipInfo(name)
+    info.create_system = 3
+    info.external_attr = 0o120777 << 16
+    return (info, target)
+def make(folder, name, *entries):
+    with zipfile.ZipFile("%s/%s.zip" % (folder, name), "w") as z:
+        for path, text in (MODULE,) + entries:
+            z.writestr(path, text)
+here, releases = sys.argv[1], sys.argv[2]
+make(here, "good", (PATH, GOOD))
+make(here, "minified", (PATH, '{"specVersion":"1.6","bomFormat":"CycloneDX"}'))
+make(here, "none")
+make(here, "empty", (PATH, ""))
+make(here, "other", (PATH, '{"bomFormat": "SPDX"}'))
+make(here, "linked", ("real.json", GOOD), link(PATH, "../real.json"))
+make(here, "linkeddir", ("real/cbom.cdx.json", GOOD), link("contract", "real"))
+make(here, "atroot", ("cbom.cdx.json", GOOD))
+make(here, "needsnone", (PATH, GOOD), ("silica.bom", '[package]\nname = "needsnone"\n\n[dependencies]\nanswer = "v3.0.0"\n'))
+make(releases, "v3.0.0")
+for v in "v4.0.0", "v5.0.0", "v6.0.0", "v7.0.0":
+    make(releases, v, (PATH, GOOD))
+EOF
+(cd "$bomt/zips" && python3 -c 'import hashlib; print(hashlib.sha256(open("v4.0.0.zip", "rb").read()).hexdigest() + "  v4.0.0.zip")' > v4.0.0.zip.sha256)
+(cd "$bomt/zips" && sed 's/v4/v5/' v4.0.0.zip.sha256 | tr '0-9a-f' '1-9a-f0' > v5.0.0.zip.sha256)
+: > "$bomt/zips/v6.0.0.zip.sha256"        # an empty checksum
+: > "$bomt/zips/v7.0.0.zip.lists-sha256"  # a checksum that cannot be downloaded
+cbomcli() { (cd "$cbomt/app" && PATH="$bomt/bin:$PATH" TMPDIR="$cbomt/tmp" "$cli" "$@"); }
+bom="$cbomt/app/silica.bom"
+fresh() { rm -rf "$cbomt/app"; mkdir -p "$cbomt/app"; }
+untouched() { [ -z "$(ls -A "$cbomt/app")" ]; }
+
+fresh
+expect "install a zip with a CBOM"      0 ""              -- cbomcli install "$cbomt/good.zip"
+check "install keeps the CBOM"          test -f "$cbomt/app/ext/good/contract/cbom.cdx.json"
+expect "install a zip with a one-line CBOM" 0 ""          -- cbomcli install "$cbomt/minified.zip"
+fresh
+expect "install refuses a zip without a CBOM" 1 ""        -- cbomcli install "$cbomt/none.zip"
+check "and says which file it lacks"    grep -q 'contract/cbom.cdx.json' "$work/stderr"
+check "and makes no ext/ or silica.bom" untouched
+check "and cleans up"                   test -z "$(ls -A "$cbomt/tmp")"
+for bad in empty other linked linkeddir atroot; do
+  expect "install refuses a bad CBOM ($bad)" 1 ""         -- cbomcli install "$cbomt/$bad.zip"
+  check "and changes nothing ($bad)"    untouched
+done
+expect "install refuses a file URL without a CBOM" 1 ""   -- cbomcli install "file://$cbomt/none.zip"
+expect "install refuses a release without a CBOM" 1 ""    -- cbomcli install answer -v v3.0.0
+expect "install refuses owner/name without a CBOM" 1 ""   -- cbomcli install someone/shapes -v v3.0.0
+check "and changes nothing (releases)"  untouched
+
+expect "install an older release"       0 ""              -- cbomcli install answer -v v1.0.0
+cp -R "$cbomt/app" "$cbomt/before"
+for v in v3.0.0 v5.0.0 v6.0.0 v7.0.0; do
+  expect "install refuses $v over an older one" 1 ""      -- cbomcli install answer -v "$v"
+  check "and keeps the older one ($v)"  diff -r "$cbomt/before" "$cbomt/app"
+  check "and cleans up ($v)"            test -z "$(ls -A "$cbomt/tmp")"
+done
+expect "install refuses a wrong checksum" 1 ""            -- cbomcli install answer -v v5.0.0
+check "and says so"                     grep -q 'checksum mismatch' "$work/stderr"
+expect "install a release with its checksum" 0 ""         -- cbomcli install answer -v v4.0.0
+check "and lists it"                    grep -qx 'answer = "v4.0.0"' "$bom"
+expect "install a release without a checksum" 0 ""        -- cbomcli install answer -v v2.0.0
+
+fresh
+printf 'use answer;\n\nfn main() -> atom {\n    case answer@answer() == 33 of {\n        true -> :ok;\n        false -> :fail\n    }\n}\n' > "$cbomt/app/main.silica"
+printf '[dependencies]\nanswer = "v3.0.0"\n' > "$bom"
+expect "build refuses an extension without a CBOM" 1 ""   -- cbomcli build .
+check "and says why"                    grep -q 'refusing to install answer' "$work/stderr"
+mkdir -p "$cbomt/app/ext/answer"
+python3 -I -m zipfile -e "$bomt/zips/v3.0.0.zip" "$cbomt/app/ext/answer"
+printf 'v3.0.0\nanswer.silica\n' > "$cbomt/app/ext/answer/.silica-install"
+expect "build uses one already in ext/ without a CBOM" 2 "" -- cbomcli run .
+rm -rf "$cbomt/app/ext"
+cp "$cbomt/needsnone.zip" "$cbomt/app/needsnone.zip"
+printf '[dependencies]\nneedsnone = "needsnone.zip"\n' > "$bom"
+expect "build refuses an extension's dependency without a CBOM" 1 "" -- cbomcli build .
+check "and names that dependency"       grep -q 'refusing to install answer' "$work/stderr"
+check "and does not install it"         test ! -e "$cbomt/app/ext/answer"
+
 # --- silica init --extension: a new extension from a template zip ---------------------
 
 mkdir -p "$work/tpl/src" "$work/tpl/tools" "$work/tpl/.github/workflows"
@@ -825,6 +924,16 @@ repository = "Silica-Language-and-Compiler/extension-example"
 EOF
 printf '# extension-example\n' > "$work/tpl/README.md"
 printf 'if: repo == extension-example\n' > "$work/tpl/.github/workflows/release.yml"
+mkdir -p "$work/tpl/contract"
+cat > "$work/tpl/contract/cbom.cdx.json" <<'EOF'
+{
+  "bomFormat": "CycloneDX",
+  "serialNumber": "urn:uuid:00000000-0000-4000-8000-000000000000",
+  "version": 1,
+  "metadata": { "component": { "name": "extension-example" } }
+}
+EOF
+printf '# Cryptography in extension-example\n' > "$work/tpl/contract/cryptography.md"
 printf '#!/usr/bin/env bash\n' > "$work/tpl/tools/package.sh"
 printf 'fn helper() -> atom { pure :ok }\n' > "$work/tpl/src/example_math.silica"
 python3 -c 'import os, sys, zipfile
@@ -842,6 +951,13 @@ grep -q '^name = "extension-my-ext"' "$new_ext/silica.bom" && pass "init renames
 grep -q '^version = "0.1.0"' "$new_ext/silica.bom" && pass "init resets the version" || fail "init resets the version"
 grep -q '^# extension-my-ext$' "$new_ext/README.md" && pass "init renames in the README" || fail "init renames in the README"
 grep -q 'extension-example' "$new_ext/.github/workflows/release.yml" && pass "init leaves the workflows alone" || fail "init leaves the workflows alone"
+new_cbom="$new_ext/contract/cbom.cdx.json"
+check "init renames in cryptography.md" grep -qx '# Cryptography in extension-my-ext' "$new_ext/contract/cryptography.md"
+check "init mentions the CBOM"         grep -q 'contract/cbom.cdx.json' "$work/stderr"
+check "init renames in the CBOM"       grep -q '"name": "extension-my-ext"' "$new_cbom"
+check "init gives the CBOM a new serial number" grep -Eq '^  "serialNumber": "urn:uuid:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}",$' "$new_cbom"
+check "and not the template's"         not grep -q '00000000-0000-4000' "$new_cbom"
+check "init keeps the rest of the CBOM" test "$(grep -v serialNumber "$new_cbom")" = "$(grep -v serialNumber "$work/tpl/contract/cbom.cdx.json" | sed 's/extension-example/extension-my-ext/')"
 [ -x "$new_ext/tools/package.sh" ] && pass "init makes scripts executable" || fail "init makes scripts executable"
 [ -f "$new_ext/src/example_math.silica" ] && pass "init strips the zip's top folder" || fail "init strips the zip's top folder"
 [ ! -e "$new_ext/.git" ] && pass "init --no-git skips git" || fail "init --no-git skips git"
@@ -853,6 +969,23 @@ grep -q '^name = "extension-pre"' "$work/ws/extension-pre/silica.bom" && pass "i
 expect "init rejects a bad name"       1 ""              -- inws init --extension "bad name" --from "$work/template.zip"
 expect "init rejects -v with --from"   1 ""              -- inws init --extension v-and-from --from "$work/template.zip" -v 1.0
 expect "init rejects a zip without silica.bom" 1 ""      -- inws init --extension not-tpl --from "$work/examplepkg.zip"
+expect "init another extension"        0 ""              -- inws init --extension my-ext2 --from "$work/template.zip" --no-git
+check "init gives each extension its own serial number" not diff -q <(grep serialNumber "$new_cbom") <(grep serialNumber "$work/ws/my-ext2/contract/cbom.cdx.json")
+python3 -c 'import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z: z.writestr("silica.bom", "[package]\nname = \"extension-example\"\n")' "$work/old-template.zip"
+expect "init from a template without a CBOM" 0 ""        -- inws init --extension old-ext --from "$work/old-template.zip" --no-git
+check "init makes no CBOM of its own"  test ! -e "$work/ws/old-ext/contract"
+
+# The template's release, whose asset must match its checksum. The fake curl serves the repository
+# someone/<name> as pkgs/<name>.zip, so the repository is named for the asset.
+fcinit() { (cd "$work/ws" && PATH="$work/fakecurl:$PATH" SILICA_TEMPLATE_REPO=someone/extension-template "$cli" init --no-git --extension "$@"); }
+cp "$work/template.zip" "$work/pkgs/extension-template.zip"
+python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() + "  extension-template.zip")' \
+  "$work/template.zip" > "$work/pkgs/extension-template.zip.sha256"
+expect "init from a release with its checksum" 0 ""      -- fcinit rel-ext
+tr '0-9a-f' '1-9a-f0' < "$work/pkgs/extension-template.zip.sha256" > "$work/pkgs/wrong" && mv "$work/pkgs/wrong" "$work/pkgs/extension-template.zip.sha256"
+expect "init refuses a wrong checksum" 1 ""              -- fcinit bad-ext
+check "and creates nothing"            test ! -e "$work/ws/bad-ext"
 [ ! -e "$work/ws/not-tpl" ] && pass "init leaves nothing behind on failure" || fail "init leaves nothing behind on failure"
 
 # --- silica init: a new project, with AI agent skills ------------------------------------
