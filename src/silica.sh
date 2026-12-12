@@ -35,6 +35,8 @@ SILICA_SPEC_VERSION_FILE="$SILICA_HOME/spec.release"  # outside spec/, which hol
 SILICA_STDLIB_DIR="$SILICA_HOME/stdlib"
 SILICA_STDLIB_VERSION_FILE="$SILICA_HOME/stdlib.release"
 BUILD_DIR_NAME=".silica-build"
+# Serialises `silica build`, `run` and `test` in one project. Path: <project>/.silica-build/.lock
+BUILD_LOCK_HELD=""
 # Library modules: SILICA_STDLIB, else ~/.silica/stdlib when it exists (a build that needs it
 # downloads it first; see ensure_stdlib).
 if [ -z "${SILICA_STDLIB:-}" ] && [ -d "$SILICA_STDLIB_DIR" ]; then SILICA_STDLIB="$SILICA_STDLIB_DIR"; fi
@@ -1045,6 +1047,56 @@ run_with_progress() {
   return "$ec"
 }
 
+# One `silica build`, `run` or `test` of a project at a time. The lock file is
+# <project>/.silica-build/.lock and holds the holder's pid. It is removed when the
+# build returns, when it fails (`die`), and when this process exits (EXIT trap:
+# SIGINT, SIGTERM, SIGHUP, and a normal or failed exit). A lock whose pid is no
+# longer running is leftover (kill -9, crash) and is taken.
+release_build_lock() {
+  local lock="${BUILD_LOCK_HELD:-}"
+  BUILD_LOCK_HELD=""
+  trap - EXIT INT TERM HUP
+  [ -n "$lock" ] || return 0
+  if [ -f "$lock" ] && [ "$(cat "$lock" 2>/dev/null || true)" = "$$" ]; then
+    rm -f "$lock"
+  fi
+}
+
+acquire_build_lock() { # acquire_build_lock <project-root>
+  local root="$1"
+  local dir="$root/$BUILD_DIR_NAME"
+  local lock="$dir/.lock"
+  local holder announced=""
+  mkdir -p "$dir" || die "cannot create $dir"
+  while true; do
+    if [ -f "$lock" ]; then
+      holder="$(cat "$lock" 2>/dev/null || true)"
+      if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then
+        if [ "$announced" != "$holder" ]; then
+          step Waiting "another silica command is using this project (pid $holder)"
+          announced="$holder"
+        fi
+        sleep 0.2
+        continue
+      fi
+      # Leftover from a process that did not clean up.
+      if [ "$(cat "$lock" 2>/dev/null || true)" = "$holder" ]; then
+        rm -f "$lock"
+      fi
+    fi
+    # noclobber: creating the file fails if it already exists (atomic on a local disk).
+    if (set -C; printf '%s\n' "$$" > "$lock") 2>/dev/null; then
+      BUILD_LOCK_HELD="$lock"
+      trap 'release_build_lock' EXIT
+      trap 'release_build_lock; exit 130' INT
+      trap 'release_build_lock; exit 143' TERM
+      trap 'release_build_lock; exit 129' HUP
+      return 0
+    fi
+    sleep 0.2
+  done
+}
+
 # Sets BUILT_EXE to the linked executable. Arguments: <path> <output-or-empty> <verbose 0|1>
 # <rebuild 0|1>. The build folder persists between builds: a build whose inputs match the last
 # one's (see build_fingerprint) reuses its program, and otherwise only the assembly that changed
@@ -1077,6 +1129,8 @@ $(printf '  %s\n' $candidates)" ;;
     entry="$(basename "$target")"
     name="${entry%.silica}"
   fi
+
+  acquire_build_lock "$root"
 
   # The extensions the project's silica.bom lists, before anything looks in ext/.
   local bom_dir
@@ -1232,6 +1286,7 @@ $(printf '  %s\n' $candidates)" ;;
       BUILT_EXE="$output"
       step Fresh "$output (unchanged since the last build)"
     fi
+    release_build_lock
     return 0
   fi
   # Something changed. Until this build succeeds the folder holds no reusable program. What the
@@ -1285,6 +1340,7 @@ $(printf '  %s\n' $candidates)" ;;
     BUILT_EXE=""
     printf '%s\n' "$fingerprint" > "$build_dir/.fingerprint"
     step Finished "$build_dir (assembly for $SEL_TARGET; assemble, link and flash it with the board's toolchain)"
+    release_build_lock
     return 0
   fi
 
@@ -1344,6 +1400,7 @@ $(printf '  %s\n' $candidates)" ;;
   BUILT_EXE="$output"
   printf '%s\n' "$fingerprint" > "$build_dir/.fingerprint"
   step Finished "$output"
+  release_build_lock
 }
 
 # ---------------------------------------------------------------------------

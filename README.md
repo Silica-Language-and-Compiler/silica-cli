@@ -303,6 +303,8 @@ no Silica compiler for ESP32_S3_raw (cross compiler on macos-applesilicon) in ~/
 
 A build runs the same three stages as the Silica repository's [project Makefiles](https://github.com/Silica-Language-and-Compiler/silica/tree/main/project_makefiles):
 
+Only one `silica build`, `run` or `test` of a project runs at a time. A second command waits on `<project>/.silica-build/.lock` until the first finishes. That file is removed when the build succeeds, when it fails, and if the process exits unexpectedly (a leftover lock whose process is gone is ignored).
+
 1. **Compile.** `<project>/.silica-build/<name>/` mirrors the sources through symlinks, so the compiler's `.sams` and `.iface` output never lands in your source tree. The modules are written to `silica.config` in `use`-dependency order with the entry last, and `silica-compiler` runs there. When the compiler exits 75 or 76 between units to reclaim memory, the CLI runs it again.
 2. **Assemble** each `.sams` file with `clang` on macOS or `cc` on Linux.
 3. **Link** with `main` as the entry point, plus any archives listed in `silica.link` by FFI wrappers.
