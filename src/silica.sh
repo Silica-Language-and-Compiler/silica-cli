@@ -43,14 +43,16 @@ if [ -z "${SILICA_STDLIB:-}" ] && [ -d "$SILICA_STDLIB_DIR" ]; then SILICA_STDLI
 # output helpers
 
 if [ -t 2 ]; then
-  c_red=$'\033[31m'; c_green=$'\033[32m'; c_cyan=$'\033[36m'; c_dim=$'\033[2m'; c_bold=$'\033[1m'; c_off=$'\033[0m'
+  c_red=$'\033[31m'; c_green=$'\033[32m'; c_cyan=$'\033[36m'; c_yellow=$'\033[33m'
+  c_dim=$'\033[2m'; c_bold=$'\033[1m'; c_off=$'\033[0m'
 else
-  c_red=; c_green=; c_cyan=; c_dim=; c_bold=; c_off=
+  c_red=; c_green=; c_cyan=; c_yellow=; c_dim=; c_bold=; c_off=
 fi
 
 die()  { printf '%serror:%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
 info() { printf '%s%s%s\n' "$c_dim" "$*" "$c_off" >&2; }
 warn() { printf '%swarning:%s %s\n' "$c_red" "$c_off" "$*" >&2; }
+notice() { printf '%snotice: %s%s\n' "$c_yellow$c_bold" "$*" "$c_off" >&2; }
 step() { printf '%s%12s%s %s\n' "$c_green$c_bold" "$1" "$c_off" "$2" >&2; }
 # fd 9 is the terminal's stderr, so progress_run can draw while a caller discards stderr.
 exec 9>&2
@@ -139,6 +141,9 @@ Environment:
   SILICA_HOME       Install root (default: ~/.silica)
   SILICA_SKIP_CLI_UPDATE
                     Set to 1 so that `silica update` does not update the CLI itself
+  SILICA_SKIP_UPDATE_CHECK
+                    Set to 1 so that `silica build`, `run` and `spec` do not look for
+                    a newer CLI or compiler in the background
   SILICA_STDLIB     A folder of library .silica modules; a `use X;` that is not part of
                     the project is resolved to $SILICA_STDLIB/**/X.silica
                     (default: ~/.silica/stdlib, downloaded when first needed)
@@ -1367,6 +1372,7 @@ cmd_build_or_run() {
         shift ;;
     esac
   done
+  schedule_update_check
   [ -n "$target" ] || die "silica $mode needs a .silica file or a project folder"
 
   select_compiler "$host_opt" "$target_opt"
@@ -1395,11 +1401,14 @@ cmd_build_or_run() {
 # AI agents, so it is stable, uncoloured, and names absolute paths and exact commands.
 cmd_spec() {
   case "${1:-}" in
+    -h|--help) echo "Usage: silica spec [--path | --minimal [<document>] | --section <number>... [--doc <document>]]"; return 0 ;;
+  esac
+  schedule_update_check
+  case "${1:-}" in
     '') ;;
     --path) printf '%s\n' "$SILICA_SPEC_DIR"; [ -f "$SILICA_SPEC_DIR/silica-specification.md" ]; return ;;
     --minimal) shift; spec_minimal "$@"; return ;;
     --section|--sections) shift; spec_section "$@"; return ;;
-    -h|--help) echo "Usage: silica spec [--path | --minimal [<document>] | --section <number>... [--doc <document>]]"; return 0 ;;
     *) die "unknown option for spec: $1 (expected --path, --minimal or --section)" ;;
   esac
 
@@ -2235,6 +2244,81 @@ script_path() {
     case "$p" in /*) ;; *) p="$d/$p" ;; esac
   done
   printf '%s/%s\n' "$(cd "$(dirname "$p")" && pwd -P)" "$(basename "$p")"
+}
+
+# The latest GitHub release tag of <owner/repo>, or empty on any failure. A short timeout so a
+# background check never hangs a build, run or spec.
+latest_github_tag() { # latest_github_tag <owner/repo>
+  local json tag auth=()
+  command -v curl >/dev/null 2>&1 || return 1
+  if [ -n "${GITHUB_TOKEN:-}" ]; then auth=(-H "Authorization: Bearer $GITHUB_TOKEN"); fi
+  json="$(curl -fsSL --max-time 4 -H "Accept: application/vnd.github+json" \
+    ${auth[@]+"${auth[@]}"} "https://api.github.com/repos/$1/releases/latest" 2>/dev/null)" || return 1
+  tag="$(printf '%s\n' "$json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  [ -n "$tag" ] || return 1
+  printf '%s\n' "$tag"
+}
+
+# True when this process is the install.sh copy in $SILICA_HOME/cli, so a newer silica-cli
+# release is something the user can pick up with `silica update`.
+cli_is_release_install() {
+  local self managed
+  self="$(script_path)"
+  managed="$(cd "$SILICA_HOME/cli/src" 2>/dev/null && pwd -P)/silica.sh"
+  [ "$self" = "$managed" ]
+}
+
+# Look up the latest CLI and compiler releases and print a yellow notice when either is newer.
+# Failures are silent: a missing network must not affect build, run or spec.
+notify_updates() {
+  local cli_repo="${SILICA_CLI_REPO:-Silica-Language-and-Compiler/silica-cli}"
+  local cli_latest="" comp_latest="" have_comp=""
+
+  if [ "$SILICA_CLI_VERSION" != "dev" ] && cli_is_release_install; then
+    cli_latest="$(latest_github_tag "$cli_repo" || true)"
+    if [ -n "$cli_latest" ] && [ "$cli_latest" != "$SILICA_CLI_VERSION" ]; then
+      notice "silica-cli $cli_latest is available (you have $SILICA_CLI_VERSION). Run: silica update"
+    fi
+  fi
+
+  if [ -z "${SILICA_COMPILER:-}" ] && [ -f "$SILICA_VERSION_FILE" ]; then
+    have_comp="$(cut -d' ' -f1 "$SILICA_VERSION_FILE")"
+    if [ -n "$have_comp" ]; then
+      comp_latest="$(latest_github_tag "$SILICA_REPO" || true)"
+      if [ -n "$comp_latest" ] && [ "$comp_latest" != "$have_comp" ]; then
+        notice "compiler $comp_latest is available (you have $have_comp). Run: silica update"
+      fi
+    fi
+  fi
+}
+
+# Start notify_updates in the background for `silica build`, `run` and `spec`. Skipped when
+# stderr is not a terminal (tests, pipes), when SILICA_SKIP_UPDATE_CHECK=1, and when a check
+# already ran recently (default 24 hours). SILICA_UPDATE_CHECK=1 forces a check;
+# SILICA_UPDATE_CHECK_SYNC=1 runs it in this process (tests).
+schedule_update_check() {
+  [ "${SILICA_SKIP_UPDATE_CHECK:-0}" != 1 ] || return 0
+  if [ "${SILICA_UPDATE_CHECK:-0}" != 1 ]; then
+    [ -t 2 ] || return 0
+  fi
+  command -v curl >/dev/null 2>&1 || return 0
+
+  local stamp="$SILICA_HOME/update-check" now last
+  now="$(date +%s)"
+  if [ "${SILICA_UPDATE_CHECK:-0}" != 1 ] && [ -f "$stamp" ]; then
+    last="$(head -n 1 "$stamp" 2>/dev/null || true)"
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    [ $((now - last)) -lt "${SILICA_UPDATE_CHECK_INTERVAL:-86400}" ] && return 0
+  fi
+  mkdir -p "$SILICA_HOME" 2>/dev/null || return 0
+  printf '%s\n' "$now" > "$stamp" 2>/dev/null || return 0
+
+  if [ "${SILICA_UPDATE_CHECK_SYNC:-0}" = 1 ]; then
+    notify_updates
+    return 0
+  fi
+  # HUP is ignored so the lookup can finish after this command returns (spec is often instant).
+  ( trap '' HUP; notify_updates ) </dev/null &
 }
 
 # `silica update` first brings the CLI itself up to the latest silica-cli release, when it was

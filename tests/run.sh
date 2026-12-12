@@ -968,5 +968,142 @@ expect "test finds modules in ext/"     0 ""              -- "$cli" test "$work/
 
 expect "compiler rejects an unknown option" 1 ""          -- inws compiler --nonsense
 
+# --- update notice on build, run and spec (no real network) -----------------------------
+
+ucheck="$work/ucheck"
+mkdir -p "$ucheck/cli/src" "$ucheck/bin" "$ucheck/spec" "$ucheck/curl"
+sed 's/^SILICA_CLI_VERSION="dev"$/SILICA_CLI_VERSION="v0.0.1"/' "$root/src/silica.sh" > "$ucheck/cli/src/silica.sh"
+chmod +x "$ucheck/cli/src/silica.sh"
+ln -s "$ucheck/cli/src/silica.sh" "$ucheck/bin/silica"
+printf 'old-compiler silica-1-host\n' > "$ucheck/bin/silica-compiler.release"
+printf '# Spec\n' > "$ucheck/spec/silica-specification.md"
+cat > "$ucheck/curl/curl" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica-cli/releases/latest)
+      printf '{\n  "tag_name": "v9.9.9"\n}\n'; exit 0 ;;
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica/releases/latest)
+      printf '{\n  "tag_name": "new-compiler"\n}\n'; exit 0 ;;
+  esac
+done
+exit 1
+EOF
+chmod +x "$ucheck/curl/curl"
+ucheck_cli() {
+  env -u SILICA_COMPILER PATH="$ucheck/curl:$PATH" SILICA_HOME="$ucheck" \
+    SILICA_UPDATE_CHECK=1 SILICA_UPDATE_CHECK_SYNC=1 \
+    "$ucheck/bin/silica" "$@"
+}
+out="$(ucheck_cli spec --path 2>&1 >/dev/null)"
+case "$out" in
+  *"silica-cli v9.9.9 is available (you have v0.0.1)"*"compiler new-compiler is available (you have old-compiler)"*)
+    pass "spec notices a newer CLI and compiler" ;;
+  *) fail "spec notices a newer CLI and compiler" "$out" ;;
+esac
+out="$(ucheck_cli spec --path 2>&1 >/dev/null)"
+case "$out" in
+  *"silica-cli v9.9.9 is available"*) pass "forced check is not throttled" ;;
+  *) fail "forced check is not throttled" "$out" ;;
+esac
+out="$(env -u SILICA_COMPILER PATH="$ucheck/curl:$PATH" SILICA_HOME="$ucheck" SILICA_UPDATE_CHECK=1 SILICA_UPDATE_CHECK_SYNC=1 \
+  SILICA_SKIP_UPDATE_CHECK=1 "$ucheck/bin/silica" spec --path 2>&1 >/dev/null)"
+case "$out" in
+  *available*) fail "SILICA_SKIP_UPDATE_CHECK skips the notice" "$out" ;;
+  *) pass "SILICA_SKIP_UPDATE_CHECK skips the notice" ;;
+esac
+
+# A checkout of the CLI (this test's $cli) is not treated as an outdated release.
+out="$(env -u SILICA_COMPILER PATH="$ucheck/curl:$PATH" SILICA_HOME="$ucheck" SILICA_UPDATE_CHECK=1 SILICA_UPDATE_CHECK_SYNC=1 \
+  "$cli" spec --path 2>&1 >/dev/null)"
+case "$out" in
+  *"silica-cli"*"available"*) fail "a CLI checkout is not reported as outdated" "$out" ;;
+  *"compiler new-compiler is available"*) pass "checkout still notices a newer compiler" ;;
+  *) fail "checkout still notices a newer compiler" "$out" ;;
+esac
+
+# Matching tags print nothing.
+cat > "$ucheck/curl/curl" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica-cli/releases/latest)
+      printf '{\n  "tag_name": "v0.0.1"\n}\n'; exit 0 ;;
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica/releases/latest)
+      printf '{\n  "tag_name": "old-compiler"\n}\n'; exit 0 ;;
+  esac
+done
+exit 1
+EOF
+chmod +x "$ucheck/curl/curl"
+out="$(ucheck_cli spec --path 2>&1 >/dev/null)"
+case "$out" in
+  *available*) fail "up to date CLI and compiler print no notice" "$out" ;;
+  *) pass "up to date CLI and compiler print no notice" ;;
+esac
+
+# The check does not delay spec: a slow lookup still returns --path immediately.
+cat > "$ucheck/curl/curl" <<'EOF'
+#!/usr/bin/env bash
+sleep 2
+for a in "$@"; do
+  case "$a" in
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica-cli/releases/latest)
+      printf '{\n  "tag_name": "v9.9.9"\n}\n'; exit 0 ;;
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica/releases/latest)
+      printf '{\n  "tag_name": "new-compiler"\n}\n'; exit 0 ;;
+  esac
+done
+exit 1
+EOF
+chmod +x "$ucheck/curl/curl"
+printf 'old-compiler silica-1-host\n' > "$ucheck/bin/silica-compiler.release"
+: > "$ucheck/bg.err"
+start=$(date +%s)
+env -u SILICA_COMPILER PATH="$ucheck/curl:$PATH" SILICA_HOME="$ucheck" SILICA_UPDATE_CHECK=1 \
+  "$ucheck/bin/silica" spec --path >/dev/null 2>"$ucheck/bg.err"
+elapsed=$(( $(date +%s) - start ))
+if [ "$elapsed" -lt 2 ]; then
+  pass "update check does not block spec"
+else
+  fail "update check does not block spec" "spec --path took ${elapsed}s"
+fi
+waited=0
+while [ "$waited" -lt 6 ]; do
+  if grep -q 'silica-cli v9.9.9 is available' "$ucheck/bg.err" \
+     && grep -q 'compiler new-compiler is available' "$ucheck/bg.err"; then
+    pass "background check prints after spec returns"
+    break
+  fi
+  sleep 1
+  waited=$((waited + 1))
+done
+[ "$waited" -lt 6 ] || fail "background check prints after spec returns" "$(cat "$ucheck/bg.err")"
+
+# build and run start the same check (sync, so we can assert on stderr).
+cat > "$ucheck/curl/curl" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica-cli/releases/latest)
+      printf '{\n  "tag_name": "v9.9.9"\n}\n'; exit 0 ;;
+    https://api.github.com/repos/Silica-Language-and-Compiler/silica/releases/latest)
+      printf '{\n  "tag_name": "new-compiler"\n}\n'; exit 0 ;;
+  esac
+done
+exit 1
+EOF
+chmod +x "$ucheck/curl/curl"
+out="$(ucheck_cli build 2>&1 >/dev/null)"
+case "$out" in
+  *"silica-cli v9.9.9 is available"*) pass "build notices a newer CLI" ;;
+  *) fail "build notices a newer CLI" "$out" ;;
+esac
+out="$(ucheck_cli run 2>&1 >/dev/null)"
+case "$out" in
+  *"compiler new-compiler is available"*) pass "run notices a newer compiler" ;;
+  *) fail "run notices a newer compiler" "$out" ;;
+esac
+
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
