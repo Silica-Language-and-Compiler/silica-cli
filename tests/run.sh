@@ -257,6 +257,122 @@ rm "$work/hello-world/.silica-build/hello-world/hello-world"
 expect "run after the program is deleted" 2 "Hello, world!" -- "$cli" run "$work/hello-world"
 expect_step "deleted program is rebuilt"         Compiling 1
 
+# One build/run/test per project: <project>/.silica-build/.lock, gone when the command finishes.
+hello_lock="$work/hello-world/.silica-build/.lock"
+broken_lock="$work/broken/.silica-build/.lock"
+if [ -e "$hello_lock" ]; then
+  fail "successful build leaves no lock" "still $hello_lock"
+else
+  pass "successful build leaves no lock"
+fi
+expect "failed build for lock cleanup" 1 "" -- "$cli" build "$work/broken"
+if [ -e "$broken_lock" ]; then
+  fail "failed build leaves no lock" "still $broken_lock"
+else
+  pass "failed build leaves no lock"
+fi
+
+# A lock whose process is gone is leftover and must not stall the next build.
+printf '9999999\n' > "$hello_lock"
+expect "stale lock does not block a build" 2 "Hello, world!" -- "$cli" run "$work/hello-world"
+if [ -e "$hello_lock" ]; then
+  fail "stale lock is removed after a build" "still $hello_lock"
+else
+  pass "stale lock is removed after a build"
+fi
+
+# A live lock: the next command waits, then builds when the holder exits.
+# Ignore INT/HUP so a signal meant for the waiter cannot take this pid down.
+bash -c 'trap "" INT HUP; while true; do sleep 1; done' &
+lock_holder=$!
+printf '%s\n' "$lock_holder" > "$hello_lock"
+"$cli" run "$work/hello-world" >"$work/lock-out" 2>"$work/lock-err" &
+lock_waiter=$!
+waited=0
+while [ "$waited" -lt 25 ]; do
+  if grep -q "another silica command is using this project" "$work/lock-err" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+  waited=$((waited + 1))
+done
+if grep -q "another silica command is using this project (pid $lock_holder)" "$work/lock-err" 2>/dev/null; then
+  pass "waits on a live lock"
+else
+  fail "waits on a live lock" "$(cat "$work/lock-err" 2>/dev/null)"
+fi
+kill -TERM "$lock_holder" 2>/dev/null
+wait "$lock_holder" 2>/dev/null || true
+wait "$lock_waiter"; lock_ec=$?
+if [ "$lock_ec" = 2 ] && [ "$(cat "$work/lock-out")" = "Hello, world!" ]; then
+  pass "builds after the lock is released"
+else
+  fail "builds after the lock is released" "exit $lock_ec; stdout: $(cat "$work/lock-out"); stderr: $(cat "$work/lock-err")"
+fi
+if [ -e "$hello_lock" ]; then
+  fail "lock is gone after a waited-for build" "still $hello_lock"
+else
+  pass "lock is gone after a waited-for build"
+fi
+
+# A waiter that is killed must not steal the holder's lock.
+bash -c 'trap "" INT HUP; while true; do sleep 1; done' &
+lock_holder=$!
+printf '%s\n' "$lock_holder" > "$hello_lock"
+"$cli" build "$work/hello-world" >"$work/lock-int-out" 2>"$work/lock-int-err" &
+lock_waiter=$!
+waited=0
+while [ "$waited" -lt 25 ]; do
+  if grep -q "another silica command is using this project" "$work/lock-int-err" 2>/dev/null; then
+    break
+  fi
+  sleep 0.2
+  waited=$((waited + 1))
+done
+# SIGKILL: a waiter that never took the lock must not remove it (and SIGINT to
+# a non-interactive bash that is in `sleep` is not always delivered).
+kill -KILL "$lock_waiter" 2>/dev/null
+wait "$lock_waiter" 2>/dev/null || true
+if kill -0 "$lock_holder" 2>/dev/null \
+   && [ -f "$hello_lock" ] && [ "$(cat "$hello_lock")" = "$lock_holder" ]; then
+  pass "killed waiter leaves the holder's lock"
+else
+  fail "killed waiter leaves the holder's lock" "lock: $(cat "$hello_lock" 2>/dev/null); holder alive: $(kill -0 "$lock_holder" && echo yes || echo no); stderr: $(cat "$work/lock-int-err" 2>/dev/null)"
+fi
+kill -TERM "$lock_holder" 2>/dev/null
+wait "$lock_holder" 2>/dev/null || true
+rm -f "$hello_lock"
+
+# Interrupting a command that holds the lock removes it.
+cat > "$work/slow-compiler" <<'EOF'
+#!/usr/bin/env bash
+sleep 60
+exit 1
+EOF
+chmod +x "$work/slow-compiler"
+SILICA_COMPILER="$work/slow-compiler" "$cli" build "$work/hello-world" >"$work/lock-hold-out" 2>"$work/lock-hold-err" &
+lock_holder=$!
+waited=0
+while [ "$waited" -lt 50 ]; do
+  if [ -f "$hello_lock" ] && [ "$(cat "$hello_lock" 2>/dev/null)" = "$lock_holder" ]; then
+    break
+  fi
+  sleep 0.2
+  waited=$((waited + 1))
+done
+if [ -f "$hello_lock" ] && [ "$(cat "$hello_lock")" = "$lock_holder" ]; then
+  pass "build writes the lock while it runs"
+else
+  fail "build writes the lock while it runs" "lock: $(cat "$hello_lock" 2>/dev/null); stderr: $(cat "$work/lock-hold-err")"
+fi
+kill -INT -"$lock_holder" 2>/dev/null || kill -INT "$lock_holder" 2>/dev/null
+wait "$lock_holder" 2>/dev/null || true
+if [ -e "$hello_lock" ]; then
+  fail "interrupted build removes the lock" "still $hello_lock"
+else
+  pass "interrupted build removes the lock"
+fi
+
 # --host and --target. This machine's own target, by any spelling, is the default build.
 machine="$("$cli" version | sed -n 's/^platform: //p')"
 expect "run --target this machine"      2 "greetings"     -- "$cli" run "$work/single/greet.silica" --target "$machine"
@@ -1032,6 +1148,11 @@ case "$out" in *helper*) fail "test ignores files that are not *_test.silica" "$
 expect "test a single passing file"    0 ""              -- inws test "$work/suite/pass_test.silica"
 expect "test needs a path"             1 ""              -- inws test
 expect "test finds no tests"           1 ""              -- inws test "$work/pkg"
+if [ -e "$work/suite/.silica-build/.lock" ]; then
+  fail "test leaves no lock" "still $work/suite/.silica-build/.lock"
+else
+  pass "test leaves no lock"
+fi
 
 # A folder build leaves test programs out, so a test's main does not clash with the project's.
 mkdir -p "$work/proj"
